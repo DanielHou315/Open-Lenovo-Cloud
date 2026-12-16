@@ -2,7 +2,10 @@
 
 ## Repo Introduction
 
-<fill in on setup>
+A native Apple Silicon macOS client for Lenovo Personal Cloud (联想个人云) NAS devices, replacing the
+Intel-only official app. Currently in the research phase: start at `docs/feasibility.md`. Never commit
+device identifiers (serial, MAC, tokens, IPs, Lenovo domain) or anything copied from the user's
+Library.
 
 ## Repo Map
 
@@ -10,9 +13,7 @@ Where things live. Update when a top-level directory is added, moved, or removed
 
 | Path | Contents |
 | --- | --- |
-| `src/` | <fill in: application code> |
-| `tests/` | <fill in: test suites, mirroring `src/`> |
-| `scripts/` | <fill in: dev and maintenance scripts> |
+| `scripts/re/` | Reverse-engineering helpers for the original client binary. |
 | `docs/` | Concise, human-facing governance: conventions, architecture, decisions. Start at `docs/README.md`. |
 | `docs/specs/`, `docs/plans/` | Agent working documents. Gitignored; do not link them as canonical. |
 | `.envrc.example` | Every environment variable, with a comment. |
@@ -24,14 +25,7 @@ Where things live. Update when a top-level directory is added, moved, or removed
 
 Only the commands needed to verify work. Everything else belongs in `docs/`.
 
-```sh
-<fill in>   # install / set up
-<fill in>   # build
-<fill in>   # run all tests
-<fill in>   # run a single test
-<fill in>   # lint + format
-<fill in>   # run the app locally
-```
+No code yet. To repeat the binary analysis, see "Reproducing the analysis" in `README.md`.
 
 ## Environment
 
