@@ -597,7 +597,7 @@ func TestScanErrorsAreNotDeletions(t *testing.T) {
 
 func TestDeadLinkIsNoticed(t *testing.T) {
 	for _, c := range []struct{ kind, path string }{
-		{"download", "/" + markerName}, {"list", "/"}, {"manageattributes", "/there"}, {"download", "/there"},
+		{"download", "/" + markerName}, {"list", "/"}, {"manageattributes", "/empty"}, {"download", "/there"}, {"info", "/big"},
 		{"upload", "/here"}, {"managemkdir", "/dir"}, {"managedelete", "/gone"}, {"access", ""},
 	} {
 		t.Run(c.kind+c.path, func(t *testing.T) {
@@ -613,6 +613,10 @@ func TestDeadLinkIsNoticed(t *testing.T) {
 			r.write("here", "x")
 			r.write("dir/x", "y")
 			r.rwrite("there", "z")
+			r.rwrite("big", strings.Repeat("b", hashFrom))
+			r.nas.mu.Lock()
+			r.nas.mkdirs("/empty") // listed as empty, so it gets a second look
+			r.nas.mu.Unlock()
 			os.Remove(filepath.Join(r.root, "gone"))
 			if c.kind == "access" {
 				r.nas.mu.Lock()
@@ -831,21 +835,91 @@ func TestFolderDeleteSparesNewArrivals(t *testing.T) {
 }
 
 func TestDownloadChangedMidway(t *testing.T) {
+	big := strings.Repeat("1", hashFrom)
+	for _, c := range []struct{ name, kind, data string }{
+		{"small file, as the download starts", "download", "short"},
+		{"large file, as the download starts", "download", big},
+		{"large file, after the data", "info", big},
+		// A small file is not looked at again after its data: if it changes then, the
+		// next run sees a new time on the NAS and downloads it again.
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t)
+			r.rwrite("f", c.data)
+			now := strings.Repeat("2", len(c.data))
+			r.nas.setHook(func(kind, p string) string {
+				if kind == c.kind && p == "/f" {
+					r.nas.files["/f"] = &node{data: now, time: r.nas.tick()}
+					r.nas.hook = nil
+				}
+				return ""
+			})
+			r.cycle()
+			if l, _ := r.trees(); l["f"] != "" {
+				t.Fatal("download went live unchecked")
+			}
+			r.settle()
+			r.want(map[string]string{"f": now})
+		})
+	}
+}
+
+func TestCorruptDownloadIsCaught(t *testing.T) {
 	r := newRig(t)
-	r.rwrite("f", strings.Repeat("1", 50))
+	r.rwrite("f", strings.Repeat("1", hashFrom))
 	r.nas.setHook(func(kind, p string) string {
-		if kind == "manageattributes" && p == "/f" { // after the data, before it goes live
-			r.nas.files["/f"] = &node{data: strings.Repeat("2", 50), time: r.nas.tick()}
+		if kind == "info" { // as if the bytes got damaged on the way
+			f := r.nas.files["/f"]
+			r.nas.files["/f"] = &node{data: strings.Repeat("2", hashFrom), time: f.time}
 			r.nas.hook = nil
 		}
 		return ""
 	})
-	r.cycle()
-	if l, _ := r.trees(); l["f"] != "" {
-		t.Fatal("stale download went live")
+	res := r.cycle()
+	if l, _ := r.trees(); l["f"] != "" || !strings.Contains(res.Failed["f"], "checksum") {
+		t.Fatalf("damaged download went live, or was not reported: %v", res.Failed)
 	}
 	r.settle()
-	r.want(map[string]string{"f": strings.Repeat("2", 50)})
+	r.want(map[string]string{"f": strings.Repeat("2", hashFrom)})
+}
+
+func TestIndexSavesListing(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Remote = "public" })
+	for i := range 30 {
+		r.rwrite(fmt.Sprintf("d%d/f", i), "x")
+	}
+	r.settle()
+	lists := func() int { r.nas.mu.Lock(); defer r.nas.mu.Unlock(); return r.nas.calls["list request"] }
+	before := lists()
+	r.cycle()
+	if lists() != before {
+		t.Fatal("listed in full though the index did not change")
+	}
+	r.rwrite("d1/new", "y") // changes the index
+	r.cycle()
+	if n := lists() - before; n == 0 || n > 6 {
+		t.Fatalf("%d list requests for 31 folders", n)
+	}
+	r.want(nil)
+
+	// A rename here changes nothing in the index, so the next run must list.
+	if err := os.Rename(filepath.Join(r.root, "d2"), filepath.Join(r.root, "d2-r")); err != nil {
+		t.Fatal(err)
+	}
+	r.settle()
+	r.want(nil)
+
+	// A rename there does not show until the next full listing.
+	r.nas.mu.Lock()
+	r.nas.rename(r.rpath("d3"), r.rpath("d3-r"))
+	r.nas.mu.Unlock()
+	r.cycle()
+	if l, _ := r.trees(); l["d3/f"] == "" {
+		t.Fatal("saw a rename the index does not show")
+	}
+	r.e.cfg.FullList = 0
+	r.settle()
+	r.want(nil)
 }
 
 // TestRandomised edits both sides at random over a link that keeps breaking,

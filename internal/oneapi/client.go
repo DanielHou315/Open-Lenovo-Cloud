@@ -9,6 +9,13 @@
 //   - "public" is a folder outside the personal space "/", as are "group/<id>".
 //     Its attributes exist only under "public/", with the slash.
 //   - Checksums sent with an upload are ignored.
+//   - "list" takes several folders at once and pages through them together; only
+//     each entry's "path" says which folder it is in ("dir" is often empty).
+//   - The public space has a file index ("listdb"). Creating, replacing or deleting a
+//     file there changes its total or newest row; a rename changes neither.
+//   - "v1/file info" gives a file's SHA-1, filled in some time after it arrives. Its
+//     times are the index's and often differ from the listing's.
+//   - A download's Last-Modified is the listing's time.
 package oneapi
 
 import (
@@ -64,6 +71,7 @@ type Entry struct {
 	Type string `json:"type"`
 	Size int64  `json:"size"` // of a directory: recursive in Stat, meaningless in List
 	Time int64  `json:"time"` // modification time, whole seconds
+	Path string `json:"path"` // full path; folders end in a slash
 
 	// Recursive counts, set by Stat on directories only.
 	Files int `json:"files"`
@@ -241,6 +249,91 @@ func (c *Client) List(ctx context.Context, dir string) ([]Entry, error) {
 	}
 }
 
+// ListMany lists several folders in one request, which is much faster than one
+// at a time when they are small. The result maps each of dirs to its entries; a
+// folder that is missing or empty has none, as with List.
+func (c *Client) ListMany(ctx context.Context, dirs []string) (map[string][]Entry, error) {
+	ask := make([]string, len(dirs))
+	of := map[string]string{} // folder as the NAS writes it -> as asked
+	for i, d := range dirs {
+		k := strings.TrimSuffix(d, "/")
+		if k == "" {
+			k = "/"
+		}
+		of[k] = d
+		ask[i] = strings.TrimSuffix(k, "/") + "/"
+	}
+	out := map[string][]Entry{}
+	seen := map[string]bool{}
+	for page := 0; ; page++ {
+		var res struct {
+			Total int     `json:"total"`
+			Pages int     `json:"pages"`
+			Files []Entry `json:"files"`
+		}
+		err := c.file(ctx, "list", map[string]any{"path": ask, "page": page, "num": pageSize,
+			"show_hidden": 1, "order": "name_asc", "ftype": "all"}, &res)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range res.Files {
+			p := strings.TrimSuffix(e.Path, "/")
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			d, ok := of[path.Dir(p)]
+			if !ok || path.Base(p) != e.Name {
+				return nil, fmt.Errorf("nas: unexpected entry %q when listing %d folders", e.Path, len(dirs))
+			}
+			out[d] = append(out[d], e)
+		}
+		if page+1 >= res.Pages || len(res.Files) == 0 {
+			if len(seen) != res.Total { // changed while we were paging
+				return nil, fmt.Errorf("nas: listing of %d folders is incomplete (%d of %d)", len(dirs), len(seen), res.Total)
+			}
+			return out, nil
+		}
+	}
+}
+
+// IndexMark sums up the NAS's file index of the public space in a few seconds. It
+// changes when a file there is created, replaced or deleted, but not on a rename.
+// Other spaces have no such index.
+func (c *Client) IndexMark(ctx context.Context) (string, error) {
+	var out struct {
+		Total int `json:"total"`
+		Files []struct {
+			ID int64 `json:"id"`
+		} `json:"files"`
+	}
+	err := c.file(ctx, "listdb", map[string]any{"path": "public/", "page": 0, "num": 1,
+		"ftype": "all", "order": "time_desc", "show_hidden": 1}, &out)
+	if err != nil {
+		return "", err
+	}
+	if len(out.Files) == 0 {
+		return fmt.Sprint(out.Total), nil
+	}
+	return fmt.Sprintf("%d/%d", out.Total, out.Files[0].ID), nil
+}
+
+// Hash returns the NAS's SHA-1 of a file, as hex, with the size it belongs to. The
+// NAS works it out some time after a file arrives; until then it is "".
+func (c *Client) Hash(ctx context.Context, p string) (string, int64, error) {
+	var out []struct {
+		Hash string `json:"hash"`
+		Size int64  `json:"size"`
+	}
+	if err := c.call(ctx, "v1/file", "info", map[string]any{"path": p}, &out); err != nil {
+		return "", 0, err
+	}
+	if len(out) != 1 || !strings.HasPrefix(out[0].Hash, "v1-") {
+		return "", 0, nil
+	}
+	return strings.TrimPrefix(out[0].Hash, "v1-"), out[0].Size, nil
+}
+
 func (c *Client) Mkdir(ctx context.Context, p string) error {
 	return c.file(ctx, "manage", map[string]any{"cmd": "mkdir", "path": p}, nil)
 }
@@ -351,8 +444,16 @@ func (c *Client) UploadChunk(ctx context.Context, ch Chunk) (string, error) {
 
 // Open streams a file from offset. The caller must bound ctx: a dead link does not
 // report itself.
-func (c *Client) Open(ctx context.Context, p string, offset int64) (io.ReadCloser, error) {
-	var rc io.ReadCloser
+// A Download is a file's contents from some offset on, with what the NAS said
+// about the file when it began.
+type Download struct {
+	io.ReadCloser
+	Size int64 // of the whole file; -1 if the NAS did not say
+	Time int64 // modification time, whole seconds; 0 if the NAS did not say
+}
+
+func (c *Client) Open(ctx context.Context, p string, offset int64) (*Download, error) {
+	var rc *Download
 	err := c.withSession(ctx, func(s string) error {
 		q := url.Values{"path": {p}, "session": {s}, "action": {"download"}, "client": {"ios"}}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+"/oneapi/file/download?"+q.Encode(), nil)
@@ -373,7 +474,17 @@ func (c *Client) Open(ctx context.Context, p string, offset int64) (io.ReadClose
 			return err
 		}
 		if resp.StatusCode == want {
-			rc = resp.Body
+			rc = &Download{ReadCloser: resp.Body, Size: -1}
+			if want == http.StatusOK {
+				rc.Size = resp.ContentLength
+			} else if _, total, ok := strings.Cut(resp.Header.Get("Content-Range"), "/"); ok {
+				if n, err := strconv.ParseInt(total, 10, 64); err == nil {
+					rc.Size = n
+				}
+			}
+			if t, err := http.ParseTime(resp.Header.Get("Last-Modified")); err == nil {
+				rc.Time = t.Unix()
+			}
 			return nil
 		}
 		if resp.StatusCode == http.StatusNotFound {

@@ -5,19 +5,24 @@ package syncer
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,6 +44,7 @@ var (
 
 	errChanged = errors.New("changed while syncing; will look again")
 	errSlice   = errors.New("continues in the next run")
+	errCorrupt = errors.New("the download does not match the NAS's checksum; will try again")
 )
 
 // Config sets up an Engine. Zero values get defaults.
@@ -56,8 +62,9 @@ type Config struct {
 	ChunkTimeout time.Duration
 	IdleTimeout  time.Duration // a download that receives nothing for this long is dead
 	TrashKeep    time.Duration
-	MinFree      int64 // bytes to leave free on the local disk
-	Transfers    int
+	MinFree      int64         // bytes to leave free on the local disk
+	Transfers    int           // large files at once; small ones get as many again
+	FullList     time.Duration // a space with a change index is still listed in full this often
 	MinChunk     int64
 	Backoff      time.Duration // first wait after a file fails; doubles each time
 }
@@ -70,6 +77,7 @@ func (c *Config) defaults() {
 	}
 	def(&c.Settle, 3*time.Second)
 	def(&c.Slice, 10*time.Minute)
+	def(&c.FullList, time.Hour)
 	def(&c.ChunkTarget, 20*time.Second)
 	def(&c.ChunkTimeout, 3*time.Minute)
 	def(&c.IdleTimeout, time.Minute)
@@ -100,6 +108,12 @@ type Engine struct {
 	chunk    int64
 	failMu   sync.Mutex
 	failures map[string]*failure
+
+	// The last full NAS listing, while the change index says it still holds.
+	cache     map[string]Remote
+	cacheMark string
+	cacheAt   time.Time
+	stale     atomic.Bool // this cycle changed, or found changes on, the NAS
 
 	progMu sync.Mutex
 	prog   Progress
@@ -205,7 +219,7 @@ func IsNet(err error) bool {
 	var pe *fs.PathError
 	var le *os.LinkError
 	switch {
-	case err == nil, errors.Is(err, errChanged), errors.Is(err, errSlice), errors.Is(err, oneapi.ErrUploadGone),
+	case err == nil, errors.Is(err, errChanged), errors.Is(err, errSlice), errors.Is(err, errCorrupt), errors.Is(err, oneapi.ErrUploadGone),
 		errors.As(err, &pe), errors.As(err, &le), errors.Is(err, fs.ErrNotExist), errors.Is(err, errLocal):
 		return false
 	case oneapi.IsAuth(err):
@@ -236,7 +250,7 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 		return res, fmt.Errorf("scan local folder: %w", err)
 	}
 	e.phase("listing the NAS")
-	remote, err := e.scanRemote(ctx)
+	remote, err := e.listRemote(ctx)
 	if err != nil {
 		return res, fmt.Errorf("scan NAS: %w", err)
 	}
@@ -266,7 +280,12 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 		}
 	}
 
-	if err := e.run(ctx, ops, &res); err != nil {
+	e.stale.Store(false)
+	err = e.run(ctx, ops, &res)
+	if e.stale.Load() {
+		e.cache = nil
+	}
+	if err != nil {
 		return res, err
 	}
 	e.purgeTrash()
@@ -398,12 +417,15 @@ func (e *Engine) checkMarkers(ctx context.Context) error {
 }
 
 func hashFile(ctx context.Context, name string) (string, error) {
+	return sumFile(ctx, name, sha256.New())
+}
+
+func sumFile(ctx context.Context, name string, h hash.Hash) (string, error) {
 	f, err := os.Open(name)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
 	buf := make([]byte, 1<<20)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -487,74 +509,157 @@ func sameLocal(name string, l *Local) bool {
 	return err == nil && fi.Mode().IsRegular() && fi.Size() == l.Size && fi.ModTime().UnixNano() == l.MTime
 }
 
+// listBatch is how many folders one listing request asks for.
+const listBatch = 20
+
+// indexed tells whether the NAS keeps a change index for a space.
+func indexed(remote string) bool { return remote == "public" || strings.HasPrefix(remote, "public/") }
+
+// listRemote returns the NAS side. Where the NAS keeps a change index, it lists
+// in full only if the index changed, this engine changed something on the NAS, or
+// FullList has passed; renames show only in the index-free full listing.
+func (e *Engine) listRemote(ctx context.Context) (map[string]Remote, error) {
+	if !indexed(e.cfg.Remote) {
+		return e.scanRemote(ctx)
+	}
+	mark, err := e.cfg.API.IndexMark(ctx)
+	if err != nil {
+		if IsNet(err) || oneapi.IsAuth(err) {
+			return nil, err
+		}
+		e.cache = nil
+		return e.scanRemote(ctx) // no usable index: list every time
+	}
+	if e.cache != nil && mark == e.cacheMark && time.Since(e.cacheAt) < e.cfg.FullList {
+		return maps.Clone(e.cache), nil
+	}
+	e.cache = nil
+	remote, err := e.scanRemote(ctx)
+	if err != nil {
+		return nil, err
+	}
+	e.cache, e.cacheMark, e.cacheAt = remote, mark, time.Now()
+	return maps.Clone(remote), nil
+}
+
+// scanRemote lists the NAS side. Four requests are always under way, each for
+// several folders if there are enough waiting: that saves time on small folders,
+// while large ones are limited by the link anyway.
 func (e *Engine) scanRemote(ctx context.Context) (map[string]Remote, error) {
+	const workers = 4
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var (
-		mu  sync.Mutex
-		wg  sync.WaitGroup
-		out = map[string]Remote{}
-		sem = make(chan struct{}, 4)
+		mu      sync.Mutex
+		cond    = sync.NewCond(&mu)
+		out     = map[string]Remote{}
+		pending = []string{""}
+		busy    int
+		wg      sync.WaitGroup
 	)
-	var walk func(rel string)
-	walk = func(rel string) {
-		defer wg.Done()
-		sem <- struct{}{}
-		defer func() { <-sem }()
-		if ctx.Err() != nil {
-			return
-		}
-		dir := e.rpath(rel)
-		es, err := e.cfg.API.List(ctx, dir)
-		e.progress(func(p *Progress) { p.Listed++ })
-		if err == nil && len(es) == 0 {
-			// A folder that is missing or unreadable also lists as empty.
-			var st oneapi.Entry
-			if st, err = e.cfg.API.Stat(ctx, dir); err == nil && st.Files+st.Dirs > 0 {
-				err = fmt.Errorf("nas listed %s as empty, but it is not", dir)
-			}
-		}
-		if err != nil {
-			cancel(err)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		self := out[rel]
-		for _, en := range es {
-			p := path.Join(rel, en.Name)
-			if en.Name == "" || en.Name == "." || en.Name == ".." || strings.Contains(en.Name, "/") {
-				cancel(fmt.Errorf("nas returned an invalid name %q in %s", en.Name, dir))
-				return
-			}
-			if ignored(p) {
-				if en.IsDir() {
-					self.IgnoredDirs++
-				} else {
-					self.IgnoredFiles++
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer cond.Broadcast()
+			for {
+				mu.Lock()
+				for len(pending) == 0 && busy > 0 && ctx.Err() == nil {
+					cond.Wait()
 				}
-				continue
+				if len(pending) == 0 || ctx.Err() != nil {
+					mu.Unlock()
+					return
+				}
+				free := workers - busy // share what waits among the free
+				n := min(listBatch, (len(pending)+free-1)/free)
+				batch := slices.Clone(pending[:n])
+				pending = pending[n:]
+				busy++
+				mu.Unlock()
+
+				sub, err := e.listBatch(ctx, batch, &mu, out)
+				mu.Lock()
+				busy--
+				if err != nil {
+					cancel(err)
+				}
+				pending = append(pending, sub...)
+				mu.Unlock()
+				cond.Broadcast()
 			}
-			if en.IsDir() {
-				out[p] = Remote{Dir: true}
-				wg.Add(1)
-				go walk(p)
-			} else {
-				out[p] = Remote{Size: en.Size, Time: en.Time}
-			}
-		}
-		if rel != "" {
-			self.Dir = true
-			out[rel] = self
-		}
+		}()
 	}
-	wg.Add(1)
-	go walk("")
 	wg.Wait()
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// listBatch lists some folders in one request and returns their subfolders.
+func (e *Engine) listBatch(ctx context.Context, batch []string, mu *sync.Mutex, out map[string]Remote) ([]string, error) {
+	dirs := make([]string, len(batch))
+	for i, rel := range batch {
+		dirs[i] = e.rpath(rel)
+	}
+	got, err := e.cfg.API.ListMany(ctx, dirs)
+	e.progress(func(p *Progress) { p.Listed += len(batch) })
+	if err != nil {
+		return nil, err
+	}
+	var subs []string
+	for i, rel := range batch {
+		sub, err := e.readDir(ctx, rel, dirs[i], got[dirs[i]], mu, out)
+		if err != nil {
+			return nil, err
+		}
+		subs = append(subs, sub...)
+	}
+	return subs, nil
+}
+
+// readDir records one listed folder in out and returns its subfolders.
+func (e *Engine) readDir(ctx context.Context, rel, dir string, es []oneapi.Entry, mu *sync.Mutex, out map[string]Remote) ([]string, error) {
+	if len(es) == 0 {
+		// A folder that is missing or unreadable also lists as empty.
+		st, err := e.cfg.API.Stat(ctx, dir)
+		if err == nil && st.Files+st.Dirs > 0 {
+			err = fmt.Errorf("nas listed %s as empty, but it is not", dir)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var sub []string
+	self := out[rel]
+	for _, en := range es {
+		p := path.Join(rel, en.Name)
+		if en.Name == "" || en.Name == "." || en.Name == ".." || strings.Contains(en.Name, "/") {
+			return nil, fmt.Errorf("nas returned an invalid name %q in %s", en.Name, dir)
+		}
+		if ignored(p) {
+			if en.IsDir() {
+				self.IgnoredDirs++
+			} else {
+				self.IgnoredFiles++
+			}
+			continue
+		}
+		if en.IsDir() {
+			out[p] = Remote{Dir: true}
+			sub = append(sub, p)
+		} else {
+			out[p] = Remote{Size: en.Size, Time: en.Time}
+		}
+	}
+	if rel != "" {
+		self.Dir = true
+		out[rel] = self
+	}
+	return sub, nil
 }
 
 func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
@@ -572,7 +677,13 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 			mu.Unlock()
 			return
 		}
+		if touchesNAS(op.Kind) {
+			e.stale.Store(true)
+		}
 		conflict, err := e.apply(ctx, op, deadline)
+		if err != nil {
+			e.stale.Store(true) // the listing may be out of date
+		}
 		if IsNet(err) {
 			if ctx.Err() == nil { // one bad file must not block the others forever
 				e.fail(op.Path, err)
@@ -631,14 +742,22 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 			p.TotalBytes += size(op)
 		}
 	})
+	// Small files are mostly waiting for replies, so more of them run at once.
 	queue := make(chan Op)
+	large := make(chan struct{}, e.cfg.Transfers)
 	var wg sync.WaitGroup
-	for range e.cfg.Transfers {
+	for range 2 * e.cfg.Transfers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for op := range queue {
-				do(op)
+				if size(op) >= smallFile {
+					large <- struct{}{}
+					do(op)
+					<-large
+				} else {
+					do(op)
+				}
 			}
 		}()
 	}
@@ -665,6 +784,20 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 		do(op)
 	}
 	return context.Cause(ctx)
+}
+
+const (
+	smallFile = 1 << 20 // smaller files count as small transfers
+	hashFrom  = 4 << 20 // larger downloads are checked against the NAS's SHA-1
+)
+
+// touchesNAS tells whether an operation changes the NAS.
+func touchesNAS(k Kind) bool {
+	switch k {
+	case MkdirRemote, MoveRemote, Upload, Merge, DeleteRemote:
+		return true
+	}
+	return false
 }
 
 func (e *Engine) ready(p string) bool {
@@ -961,15 +1094,15 @@ func (i *idleReader) Read(p []byte) (int, error) {
 }
 
 // fetch brings the NAS version into a temporary file, resuming if possible.
-func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp string, err error) {
+func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp string, fresh bool, err error) {
 	if err := os.MkdirAll(e.abs(tmpDir), 0o700); err != nil {
-		return "", err
+		return "", false, err
 	}
 	sum := sha256.Sum256([]byte(op.Path))
 	tmp = filepath.Join(e.abs(tmpDir), hex.EncodeToString(sum[:16]))
 	size, rtime, err := e.st.getDownload(op.Path)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if size != op.Remote.Size || rtime != op.Remote.Time {
@@ -977,31 +1110,31 @@ func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp stri
 	}
 	f, err := os.OpenFile(tmp, flags, 0o600)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer f.Close()
 	if err := e.st.putDownload(op.Path, op.Remote.Size, op.Remote.Time); err != nil {
-		return "", err
+		return "", false, err
 	}
 	off, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if off > op.Remote.Size {
 		if err := f.Truncate(0); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if off, err = f.Seek(0, io.SeekStart); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	if off < op.Remote.Size {
 		var vfs syscall.Statfs_t
 		if err := syscall.Statfs(e.cfg.Root, &vfs); err != nil {
-			return "", fmt.Errorf("%w: %v", errLocal, err)
+			return "", false, fmt.Errorf("%w: %v", errLocal, err)
 		}
 		if free := int64(vfs.Bavail) * int64(vfs.Bsize); free-(op.Remote.Size-off) < e.cfg.MinFree {
-			return "", fmt.Errorf("%w: not enough free disk space", errLocal)
+			return "", false, fmt.Errorf("%w: not enough free disk space", errLocal)
 		}
 		if off > 0 {
 			e.cfg.Logf("resuming download of %s at %d of %d bytes", op.Path, off, op.Remote.Size)
@@ -1013,11 +1146,13 @@ func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp stri
 		rc, err := e.cfg.API.Open(dctx, e.rpath(op.Path), off)
 		if err != nil {
 			if cause := context.Cause(dctx); cause != nil {
-				return "", cause
+				return "", false, cause
 			}
-			return "", err
+			return "", false, err
 		}
 		defer rc.Close()
+		// Whether the NAS says it is sending the planned version.
+		fresh = off == 0 && rc.Size == op.Remote.Size && rc.Time == op.Remote.Time
 		src := &idleReader{rc, timer, e.cfg.IdleTimeout}
 		for off < op.Remote.Size {
 			n, err := io.CopyN(f, src, min(op.Remote.Size-off, 1<<20))
@@ -1027,20 +1162,55 @@ func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp stri
 				break
 			}
 			if err == io.EOF {
-				return "", io.ErrUnexpectedEOF // reconnect and resume
+				return "", false, io.ErrUnexpectedEOF // reconnect and resume
 			}
 			if err != nil {
 				if cause := context.Cause(dctx); cause != nil {
-					return "", cause
+					return "", false, cause
 				}
-				return "", err
+				return "", false, err
 			}
 			if time.Now().After(deadline) {
-				return "", errSlice
+				return "", false, errSlice
 			}
 		}
 	}
-	return tmp, f.Sync()
+	return tmp, fresh, f.Sync()
+}
+
+// verify makes sure that a finished download is whole and of the planned
+// version: if it changed on the NAS meanwhile, the pieces may not belong together.
+// A small file that came in one reply is taken on that reply's word. Large files
+// are checked against the NAS's SHA-1 where it has one, like Syncthing's blocks,
+// and again by size and time unless one reply said both.
+func (e *Engine) verify(ctx context.Context, op Op, tmp string, fresh bool) error {
+	if op.Remote.Size < hashFrom {
+		if fresh {
+			return nil
+		}
+		return e.sameRemote(ctx, op.Path, op.Remote)
+	}
+	want, size, err := e.cfg.API.Hash(ctx, e.rpath(op.Path))
+	if IsNet(err) || oneapi.IsAuth(err) {
+		return err
+	}
+	if err != nil || want == "" || size != op.Remote.Size {
+		return e.sameRemote(ctx, op.Path, op.Remote) // no checksum to go by
+	}
+	got, err := sumFile(ctx, tmp, sha1.New())
+	if err != nil {
+		return err
+	}
+	if got == want {
+		if fresh {
+			return nil
+		}
+		return e.sameRemote(ctx, op.Path, op.Remote)
+	}
+	if err := e.sameRemote(ctx, op.Path, op.Remote); err != nil {
+		return err
+	}
+	return errCorrupt
 }
 
 func (e *Engine) download(ctx context.Context, op Op, deadline time.Time) (conflict string, err error) {
@@ -1048,14 +1218,13 @@ func (e *Engine) download(ctx context.Context, op Op, deadline time.Time) (confl
 	if !sameLocal(name, op.Local) {
 		return "", errChanged
 	}
-	tmp, err := e.fetch(ctx, op, deadline)
+	tmp, fresh, err := e.fetch(ctx, op, deadline)
 	if err != nil {
 		return "", err
 	}
 	discard := func() { _ = os.Remove(tmp); _ = e.st.dropDownload(op.Path) }
-	// If it changed on the NAS meanwhile, the pieces may not belong together.
-	if err := e.sameRemote(ctx, op.Path, op.Remote); err != nil {
-		if errors.Is(err, errChanged) {
+	if err := e.verify(ctx, op, tmp, fresh); err != nil {
+		if errors.Is(err, errChanged) || errors.Is(err, errCorrupt) {
 			discard()
 		}
 		return "", err

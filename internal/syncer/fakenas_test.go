@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -129,8 +130,9 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	valid := fmt.Sprint("s", n.session)
 	entry := func(p string) map[string]any {
 		f := n.files[p]
-		m := map[string]any{"name": path.Base(p), "type": "file", "size": len(f.data), "time": f.time}
+		m := map[string]any{"name": path.Base(p), "type": "file", "size": len(f.data), "time": f.time, "path": p}
 		if f.dir {
+			m["path"] = strings.TrimSuffix(p, "/") + "/"
 			files, dirs := 0, 0
 			for _, q := range n.under(p) {
 				if n.files[q].dir {
@@ -244,7 +246,7 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 		after()
-		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(f.data))
+		http.ServeContent(w, r, "", time.Unix(f.time, 0), strings.NewReader(f.data))
 	default:
 		var q struct {
 			Method, Session string
@@ -265,8 +267,12 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p, _ := q.Params.Path.(string)
+		paths := []string{path.Clean(p)}
 		if l, ok := q.Params.Path.([]any); ok {
-			p = l[0].(string)
+			p, paths = l[0].(string), nil
+			for _, v := range l {
+				paths = append(paths, path.Clean(v.(string)))
+			}
 		}
 		if p == "public" && q.Params.Cmd == "attributes" { // needs the slash, unlike other folders
 			fail(-40004)
@@ -275,18 +281,35 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p = path.Clean(p)
 		after := gate(q.Method+q.Params.Cmd, p)
 		if q.Method == "list" {
-			if n.hook != nil && n.hook("list", p) == "empty" {
-				reply(map[string]any{"total": 0, "pages": 1, "files": nil})
-				return
-			}
+			n.calls["list request"]++
 			var all []any
-			for _, f := range n.under(p) {
-				if path.Dir(f) == p {
-					all = append(all, entry(f))
+			for i, d := range paths {
+				if i > 0 {
+					defer gate("list", d)()
+				}
+				if n.hook != nil && n.hook("list", d) == "empty" {
+					continue
+				}
+				for _, f := range n.under(d) {
+					if path.Dir(f) == d {
+						all = append(all, entry(f))
+					}
 				}
 			}
 			after()
 			reply(map[string]any{"total": len(all), "pages": 1, "files": all}) // also for missing folders
+			return
+		}
+		if q.Method == "listdb" { // the index of the public space; ids grow like times
+			total, newest := 0, int64(0)
+			for _, f := range n.under("public") {
+				if !n.files[f].dir {
+					total++
+					newest = max(newest, n.files[f].time)
+				}
+			}
+			after()
+			reply(map[string]any{"total": total, "files": []any{map[string]any{"id": newest}}})
 			return
 		}
 		if q.Params.Cmd == "mkdir" {
@@ -298,6 +321,12 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if n.files[p] == nil {
 			after()
 			fail(-40004)
+			return
+		}
+		if q.Method == "info" {
+			after()
+			f := n.files[p]
+			reply([]any{map[string]any{"hash": fmt.Sprintf("v1-%x", sha1.Sum([]byte(f.data))), "size": len(f.data)}})
 			return
 		}
 		switch q.Params.Cmd {
