@@ -33,8 +33,9 @@ go vet ./... && go test -race ./...
 docker compose build
 ```
 
-Without Go on the host, run the first line in the `golang` image named in `Dockerfile`. When testing
-against a live NAS, always reuse one `machine-id`: every new one uses up a device slot of the account.
+Without Go on the host, run the first line in the `golang:1.27` image (`-race` does not work in the
+Alpine one). When testing against a live NAS, always reuse one `machine-id`: every new one uses up a
+device slot of the account.
 
 To repeat the binary analysis, see "Reproducing the analysis" in `README.md`.
 
