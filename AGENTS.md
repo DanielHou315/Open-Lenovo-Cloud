@@ -2,8 +2,8 @@
 
 ## Repo Introduction
 
-A native Apple Silicon macOS client for Lenovo Personal Cloud (联想个人云) NAS devices, replacing the
-Intel-only official app. Currently in the research phase: start at `docs/feasibility.md`. Never commit
+A Linux client for Lenovo Personal Cloud (联想个人云) NAS devices. `olc-sync` runs in Docker and keeps the
+NAS's files in two-way sync with a local folder, over Lenovo's VPN. Start at `docs/sync.md`. Never commit
 device identifiers (serial, MAC, tokens, IPs, Lenovo domain) or anything copied from the user's
 Library.
 
@@ -13,6 +13,9 @@ Where things live. Update when a top-level directory is added, moved, or removed
 
 | Path | Contents |
 | --- | --- |
+| `cmd/olc-sync/` | The sync service and its CLI. |
+| `cmd/olc-vpn/` | VPN diagnostics: login, probe, TCP forwarding, TUN. |
+| `internal/` | Sync engine (`syncer`), NAS file API (`oneapi`), VPN (`memenet`, `netstack`, `tun`), Lenovo sign-in (`lenovo`). |
 | `scripts/re/` | Reverse-engineering helpers for the original client binary. |
 | `docs/` | Concise, human-facing governance: conventions, architecture, decisions. Start at `docs/README.md`. |
 | `docs/specs/`, `docs/plans/` | Agent working documents. Gitignored; do not link them as canonical. |
@@ -25,7 +28,15 @@ Where things live. Update when a top-level directory is added, moved, or removed
 
 Only the commands needed to verify work. Everything else belongs in `docs/`.
 
-No code yet. To repeat the binary analysis, see "Reproducing the analysis" in `README.md`.
+```sh
+go vet ./... && go test -race ./...
+docker compose build
+```
+
+Without Go on the host, run the first line in the `golang` image named in `Dockerfile`. When testing
+against a live NAS, always reuse one `machine-id`: every new one uses up a device slot of the account.
+
+To repeat the binary analysis, see "Reproducing the analysis" in `README.md`.
 
 ## Environment
 
