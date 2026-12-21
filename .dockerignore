@@ -1,0 +1,6 @@
+# Only what the build needs. Keeps credentials (.envrc, session.json) out of images and build cache.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/

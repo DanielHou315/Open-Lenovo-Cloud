@@ -20,6 +20,8 @@ type Client struct {
 	rxCh    chan []byte
 	closeCh chan struct{}
 	once    sync.Once
+
+	peers peerTable
 }
 
 // Connect authenticates to the MemeNet Auth Server and establishes the Gateway UDP tunnel.
@@ -168,6 +170,12 @@ func (c *Client) asLoop() {
 				c.cfg.Logf("AS: reader closed: %v", err)
 			}
 			return
+		}
+		if cmd == asCmdPeerStatus && ret == 0 {
+			if p, ok := c.peers.apply(body); ok {
+				c.cfg.Logf("AS: peer %q vip=%s online=%v", p.Name, p.VIP, p.Online)
+			}
+			continue
 		}
 		if cmd != asCmdKeepalive {
 			c.cfg.Logf("AS: push cmd=%d ret=%d len=%d", cmd, ret, len(body))

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -24,10 +25,17 @@ const (
 	asCmdKeepalive     uint16 = 4
 	asCmdGetNetworks   uint16 = 5
 	asCmdSwitchNetwork uint16 = 6
+	asCmdPeerStatus    uint16 = 7
 	asCmdLocalInfo     uint16 = 9
 
 	asRetRedirect uint16 = 0xd3 // 211
 )
+
+// ErrDeviceRefused means the account accepted the password but not this device.
+// It was seen after several new machine IDs had been registered in a row.
+var ErrDeviceRefused = errors.New("memenet: the account refuses this device (ret=203), probably because too many devices are registered")
+
+const retDeviceRefused = 203
 
 // PeerDevice describes a device or gateway in a MemeNet virtual network.
 type PeerDevice struct {
@@ -495,7 +503,10 @@ func asConnectAndAuth(ctx context.Context, cfg Config) (*asConn, *LogonInfo, err
 	}
 	if cmd != asCmdDeviceLogon || retCode != 0 {
 		ac.close()
-		return nil, nil, fmt.Errorf("as CNC_DEVICE failed: cmd=%d ret=%d body=%q", cmd, retCode, string(body))
+		if retCode == retDeviceRefused {
+			return nil, nil, ErrDeviceRefused
+		}
+		return nil, nil, fmt.Errorf("as CNC_DEVICE failed: cmd=%d ret=%d", cmd, retCode)
 	}
 
 	info, err := parseLogonJSON(body)

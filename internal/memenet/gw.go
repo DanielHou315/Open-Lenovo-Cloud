@@ -755,7 +755,9 @@ func (g *gwConn) sendIPv4(pkt []byte) error {
 		return fmt.Errorf("gw sendIPv4: not an IPv4 packet")
 	}
 	eth := make([]byte, 14+len(pkt))
+	g.txMu.Lock() // handleARP updates gwMAC concurrently
 	copy(eth[0:6], g.gwMAC[:])
+	g.txMu.Unlock()
 	copy(eth[6:12], g.localMAC[:])
 	eth[12] = 0x08
 	eth[13] = 0x00

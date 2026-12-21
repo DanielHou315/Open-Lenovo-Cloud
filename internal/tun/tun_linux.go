@@ -5,6 +5,7 @@ package tun
 import (
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"unsafe"
@@ -13,7 +14,7 @@ import (
 )
 
 type linuxTUN struct {
-	fd   int
+	f    *os.File
 	name string
 }
 
@@ -36,17 +37,22 @@ func Open(desiredName string) (Device, error) {
 		return nil, fmt.Errorf("linux TUNSETIFF: %w", errno)
 	}
 	name := strings.TrimRight(string(ifr[:16]), "\x00")
-	return &linuxTUN{fd: fd, name: name}, nil
+	// Non-blocking, so that Close interrupts a pending read.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("linux TUN nonblock: %w", err)
+	}
+	return &linuxTUN{f: os.NewFile(uintptr(fd), "/dev/net/tun"), name: name}, nil
 }
 
 func (l *linuxTUN) Name() string { return l.name }
 
 func (l *linuxTUN) ReadIPv4(buf []byte) (int, error) {
-	return unix.Read(l.fd, buf)
+	return l.f.Read(buf)
 }
 
 func (l *linuxTUN) WriteIPv4(pkt []byte) error {
-	_, err := unix.Write(l.fd, pkt)
+	_, err := l.f.Write(pkt)
 	return err
 }
 
@@ -69,5 +75,5 @@ func (l *linuxTUN) Configure(clientVIP, _ net.IP, routes []net.IPNet, mtu int) e
 }
 
 func (l *linuxTUN) Close() error {
-	return unix.Close(l.fd)
+	return l.f.Close()
 }

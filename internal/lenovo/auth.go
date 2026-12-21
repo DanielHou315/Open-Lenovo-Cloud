@@ -147,6 +147,7 @@ type Session struct {
 	DeviceUUID   string    `json:"device_uuid,omitempty"`
 	MemeAccount  string    `json:"meme_account"`
 	MemePassword string    `json:"meme_password"`
+	MemeHashed   bool      `json:"meme_password_hashed,omitempty"` // MemePassword is an MD5 hex digest
 	AccessToken  string    `json:"access_token,omitempty"`
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	ExpiresIn    int64     `json:"expires_in,omitempty"`
@@ -405,8 +406,11 @@ func (c *Client) InteractiveLogin(ctx context.Context, opts InteractiveLoginOpts
 
 	loginURL := LoginURL(cbURL)
 	fmt.Fprintf(out, "\n1. Open this URL in your browser and sign in with your Lenovo ID:\n\n  %s\n\n", loginURL)
-	fmt.Fprintf(out, "2. After sign-in, your browser will land on a page showing a small icon with a URL like:\n   %s?lenovoid.wust=...\n", cbURL)
-	fmt.Fprintf(out, "3. Copy that full URL from the browser address bar and paste it here:\n> ")
+	fmt.Fprintf(out, "2. After sign-in you will land on a nearly blank page showing only a small icon. This is expected:\n"+
+		"   Lenovo only returns to its own site, and that address keeps the sign-in code visible. It looks like:\n\n"+
+		"  %s?lenovoid.wust=...\n\n", cbURL)
+	fmt.Fprintf(out, "3. Copy the full address from the browser's address bar and paste it here. It contains a sign-in code,\n"+
+		"   so do not share it:\n> ")
 
 	codeCh := make(chan string, 1)
 	errCh := make(chan error, 1)

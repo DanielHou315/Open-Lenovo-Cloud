@@ -43,7 +43,8 @@ Sub-commands sit in `params.cmd` (e.g. `method: "manage"`, `cmd: "rename"`).
 Downloads and previews are plain GETs:
 `GET /oneapi/file/download?path=<path>&session=<session>&action=download&client=ios` (`action=open`
 streams for preview). Uploads go to `/oneapi/file/upload` (v1: `/oneapi/v1/file/upload`) in chunks
-with `pid offset name todir size overwrite md5 cttime`. Live events: `GET /oneapi/event/sub` as
+with `pid offset name todir size overwrite md5 cttime`. **Verified:** only v1 resumes. Send the first chunk
+with an empty `pid`; the reply assigns one for the rest. See `internal/oneapi/client.go` for the pitfalls. Live events: `GET /oneapi/event/sub` as
 `text/event-stream`.
 
 Two generations coexist: `/oneapi/<module>` and `/oneapi/v1/<module>`. Feature flags come from

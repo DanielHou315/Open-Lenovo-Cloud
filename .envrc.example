@@ -8,6 +8,9 @@ export MEMENET_PASSWORD=""
 export MEMENET_HASHED_PASSWORD="false"
 # Optional: 1 (none), 2 (RC4+HMAC-MD5, default), 3 (AES-256-CBC+HMAC-SHA1)
 export MEMENET_ALGO_LEVEL="2"
+# Optional: fixed device identity for olc-vpn (any 32 hex characters). Without it, every new hostname,
+# and so every new container, registers another device with the account.
+export MEMENET_MACHINE_ID=""
 # Optional: override auto-discovered NAS virtual IP (e.g. 25.x.x.x)
 export NAS_VIP=""
 # Optional: Lenovo cloud tokens for device discovery and background auto-rotation

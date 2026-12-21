@@ -386,4 +386,6 @@ after a Lenovo Passport OAuth login:
 - **Report local info or the peer stays silent.** After the gateway tunnel is up, `sdvnd` sends AS `cmd=9` with JSON `{"lanip": "<local IPv4>", "lanport": <local UDP port>}`. Until this is sent, the gateway forwards our packets but the NAS never answers. After it, the AS pushes `cmd=7` (peer online) and TCP flows.
 - **Frames.** Each `cmd=1` frame carries an Ethernet II frame. The destination MAC is the gateway MAC learned with an ARP request (it looks like `00:ff:<gateway vip bytes>`). The 9-byte GW header `dstVIP` is `255.255.255.255` for routed traffic.
 - **ICMP redirects.** The gateway may answer with ICMP type 5 pointing at a peer gateway. Traffic still flows through our own gateway; the redirect can be ignored.
+- **Finding the NAS.** Its virtual IP arrives only in the AS `cmd=7` push: `{"status":"online","vip":...,"device":{"id","domain","name"}}`.
+- **Device limit.** Each new `machineId` registers a device. After several, `cmd=3` returned `ret=203`; reusing an earlier `machineId` worked at once.
 - **Gateway list.** `SwitchNetwork` returns `gateways[]` with `vnet`/`vmask` (a /14 per gateway); a client is assigned a VIP inside its gateway's range.
