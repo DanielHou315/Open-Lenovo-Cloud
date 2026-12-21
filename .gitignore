@@ -1,6 +1,12 @@
-# Environment
+# Environment & local secrets
 .env
 .envrc
+session.json
+*.session.json
+
+# Build artifacts
+/olc-vpn
+/olc-vpn-*
 
 # Logs
 log/

@@ -1,0 +1,17 @@
+# Copy to .envrc and fill in your credentials (never commit .envrc).
+# Run `./scripts/lenovo-login.sh` (or `olc-vpn -mode login`) to sign in via
+# Lenovo Passport and print these values automatically.
+
+export MEMENET_ACCOUNT=""
+export MEMENET_PASSWORD=""
+# Set to "true" if MEMENET_PASSWORD is already a 32-char hex MD5 hash
+export MEMENET_HASHED_PASSWORD="false"
+# Optional: 1 (none), 2 (RC4+HMAC-MD5, default), 3 (AES-256-CBC+HMAC-SHA1)
+export MEMENET_ALGO_LEVEL="2"
+# Optional: override auto-discovered NAS virtual IP (e.g. 25.x.x.x)
+export NAS_VIP=""
+# Optional: Lenovo cloud tokens for device discovery and background auto-rotation
+export LENOVO_ACCESS_TOKEN=""
+export LENOVO_REFRESH_TOKEN=""
+# Optional: JSON file storing credentials and rotated tokens (mode 0600, gitignored)
+export OLC_STATE_FILE=""
