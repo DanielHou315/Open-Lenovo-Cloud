@@ -69,12 +69,17 @@ Each becomes the subfolder `name`, with its own database, marker and deletion ch
   back, it continues where it was, and **catches up on deletions made meanwhile**.
 - The local subfolder must be new or empty the first time, so that private files are never published.
 - Everyone who can see a space also sees a small `.olc-sync` file in it.
-- Large spaces take minutes to list, so they are checked less often than `OLC_INTERVAL`.
+- Large spaces take minutes to list, so they are checked less often than `OLC_INTERVAL`. The exception
+  is `public` and folders in it; see below.
 
 ## What to expect
 
 - Local changes start syncing within seconds. Changes on the NAS are found by listing it every
   `OLC_INTERVAL` (default 5 minutes), because the NAS offers no usable change feed.
+- In `public`, a look at the NAS's file index takes seconds and shows whether a file was added,
+  replaced or deleted. The space is listed in full only then, after this client changed something
+  there, and at least hourly. **Renames on the NAS can take up to an hour to arrive**, as can changes
+  that the index does not show.
 - **Deleting here** moves the NAS copy to its recycle bin.
 - **Deleting on the NAS** deletes the local file for good. Restore it from the recycle bin on the NAS.
 - **Replaced versions:** when an edit on the NAS replaces a local file, the old version goes to
@@ -99,7 +104,9 @@ the data folder; everything is then downloaded again, and nothing is deleted.
 Each run (`internal/syncer`):
 
 1. checks both markers;
-2. scans both sides completely, and gives up if any part cannot be read;
+2. scans both sides completely, and gives up if any part cannot be read. NAS folders are listed several
+   to a request. In `public` the last listing is reused while the file index is unchanged, for at most
+   an hour, like Syncthing's hourly full rescan;
 3. compares them with the state of the last sync, kept in SQLite. This is what tells a new file from
    one deleted on the other side. `Plan` makes all decisions and does no I/O;
 4. applies the changes, small files first and deletions last. Just before each step it checks that the
@@ -107,7 +114,10 @@ Each run (`internal/syncer`):
 
 For slow and broken links: uploads go in chunks sized to take about 20 seconds, downloads go to
 `.olc-tmp`, and both resume after a restart. A file appears under its name only when complete. After 10
-minutes a run starts no new transfer, and a long one pauses, so that new changes get through.
+minutes a run starts no new transfer, and a long one pauses, so that new changes get through. Small
+files download six at a time, large ones three. A finished download is checked before it goes live:
+a small one by the size and time that the NAS sent with it, a large one (4 MiB or more) against the
+NAS's SHA-1 where it has one, like Syncthing's block hashes, and otherwise by asking the NAS again.
 
 NAS behaviour that the code depends on is listed at the top of `internal/oneapi/client.go`. Two limits
 follow from it: an edit on the NAS that changes neither size nor timestamp goes unnoticed, and uploads
