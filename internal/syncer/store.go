@@ -16,6 +16,7 @@ type Base struct {
 	Hash       string // SHA-256 of the contents
 	LocalMTime int64  // nanoseconds
 	RemoteTime int64  // seconds
+	Kept       bool   // removed here on purpose, while the NAS keeps it
 }
 
 type store struct{ db *sql.DB }
@@ -35,11 +36,20 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;`)
 		db.Close()
 		return nil, err
 	}
+	var n int
+	err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('base') WHERE name = 'kept'`).Scan(&n)
+	if err == nil && n == 0 { // written by an older version
+		_, err = db.Exec(`ALTER TABLE base ADD COLUMN kept INTEGER NOT NULL DEFAULT 0`)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &store{db}, nil
 }
 
 func (s *store) load() (map[string]Base, error) {
-	rows, err := s.db.Query(`SELECT path, dir, size, hash, lmtime, rtime FROM base`)
+	rows, err := s.db.Query(`SELECT path, dir, size, hash, lmtime, rtime, kept FROM base`)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +58,7 @@ func (s *store) load() (map[string]Base, error) {
 	for rows.Next() {
 		var p string
 		var b Base
-		if err := rows.Scan(&p, &b.Dir, &b.Size, &b.Hash, &b.LocalMTime, &b.RemoteTime); err != nil {
+		if err := rows.Scan(&p, &b.Dir, &b.Size, &b.Hash, &b.LocalMTime, &b.RemoteTime, &b.Kept); err != nil {
 			return nil, err
 		}
 		out[p] = b
@@ -57,15 +67,37 @@ func (s *store) load() (map[string]Base, error) {
 }
 
 func (s *store) put(p string, b Base) error {
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO base VALUES (?,?,?,?,?,?)`, p, b.Dir, b.Size, b.Hash, b.LocalMTime, b.RemoteTime)
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO base (path, dir, size, hash, lmtime, rtime, kept) VALUES (?,?,?,?,?,?,?)`,
+		p, b.Dir, b.Size, b.Hash, b.LocalMTime, b.RemoteTime, b.Kept)
 	return err
+}
+
+func below(p string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p) + "/%"
 }
 
 // forget drops p and everything below it.
 func (s *store) forget(p string) error {
-	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)
-	_, err := s.db.Exec(`DELETE FROM base WHERE path = ? OR path LIKE ? ESCAPE '\'`, p, esc+"/%")
+	_, err := s.db.Exec(`DELETE FROM base WHERE path = ? OR path LIKE ? ESCAPE '\'`, p, below(p))
 	return err
+}
+
+func (s *store) keep(p string) error {
+	_, err := s.db.Exec(`UPDATE base SET kept = 1 WHERE path = ?`, p)
+	return err
+}
+
+// unkeep forgets kept entries at or below p ("" for all) and counts the files.
+func (s *store) unkeep(p string) (files int, err error) {
+	where, args := `kept = 1`, []any{}
+	if p != "" {
+		where, args = `kept = 1 AND (path = ? OR path LIKE ? ESCAPE '\')`, []any{p, below(p)}
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM base WHERE dir = 0 AND `+where, args...).Scan(&files); err != nil {
+		return 0, err
+	}
+	_, err = s.db.Exec(`DELETE FROM base WHERE `+where, args...)
+	return files, err
 }
 
 type upload struct {

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -45,9 +45,8 @@ var (
 type Config struct {
 	Root   string // local folder
 	Remote string // folder on the NAS, default "/" (the personal space); shared ones look like "public"
-	// Skip lists names directly in Root that belong to another Engine.
-	Skip   []string
 	DBFile string
+	Keep   bool // what is deleted or moved away in Root stays on the NAS
 	API    *oneapi.Client
 	Logf   func(string, ...any)
 
@@ -101,7 +100,6 @@ type Engine struct {
 	chunk    int64
 	failMu   sync.Mutex
 	failures map[string]*failure
-	clash    map[string]string // found by scanRemote
 }
 
 type failure struct {
@@ -113,6 +111,7 @@ type failure struct {
 // Result summarises a cycle.
 type Result struct {
 	Tracked   int               `json:"tracked_files"`
+	Kept      int               `json:"kept_files"` // on the NAS only, on purpose
 	Done      int               `json:"changes_applied"`
 	Waiting   int               `json:"changes_waiting"`       // still in transfer, busy or backing off
 	Paused    int               `json:"transfers_paused"`      // subset of Waiting: resume right away
@@ -144,6 +143,17 @@ func Approve(dbFile, id string) error {
 	}
 	defer st.db.Close()
 	return st.set("approved_deletion", id)
+}
+
+// Fetch makes files that were kept on the NAS only come back in the next cycle, for
+// one path or, with "", for all. It returns their number.
+func Fetch(dbFile, rel string) (int, error) {
+	st, err := openStore(dbFile)
+	if err != nil {
+		return 0, err
+	}
+	defer st.db.Close()
+	return st.unkeep(rel)
 }
 
 func (e *Engine) abs(rel string) string { return filepath.Join(e.cfg.Root, filepath.FromSlash(rel)) }
@@ -184,7 +194,6 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("scan local folder: %w", err)
 	}
-	e.clash = map[string]string{}
 	remote, err := e.scanRemote(ctx)
 	if err != nil {
 		return res, fmt.Errorf("scan NAS: %w", err)
@@ -195,13 +204,14 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 		}
 	}
 
-	ops := Plan(local, remote, base)
-	if files, id := MassDeletion(ops, base); id != "" {
-		ok, err := e.st.get("approved_deletion")
-		if err != nil {
-			return res, err
-		}
-		if ok != id {
+	ops := Plan(local, remote, base, e.cfg.Keep)
+	files, id := MassDeletion(ops, base)
+	ok, err := e.approved(files, id)
+	if err != nil {
+		return res, err
+	}
+	if id != "" {
+		if !ok {
 			res.Deletions, res.DeleteID = files, id
 			kept := ops[:0]
 			for _, op := range ops {
@@ -218,7 +228,7 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 		return res, err
 	}
 	e.purgeTrash()
-	res.Failed = e.clash
+	res.Failed = map[string]string{}
 	e.failMu.Lock()
 	for p, f := range e.failures {
 		res.Failed[p] = f.msg
@@ -226,11 +236,52 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 	e.failMu.Unlock()
 	base, err = e.st.load()
 	for _, b := range base {
-		if !b.Dir {
+		switch {
+		case b.Dir:
+		case b.Kept:
+			res.Kept++
+		default:
 			res.Tracked++
 		}
 	}
 	return res, err
+}
+
+// approved reports whether this deletion may go ahead. Approval covers the files it
+// was given for until they are gone, so an interrupted deletion can continue.
+func (e *Engine) approved(files []string, id string) (bool, error) {
+	if id == "" {
+		return true, e.st.set("approved_files", "")
+	}
+	ok, err := e.st.get("approved_deletion")
+	if err != nil {
+		return false, err
+	}
+	if ok == id {
+		b, err := json.Marshal(files)
+		if err != nil {
+			return false, err
+		}
+		return true, e.st.set("approved_files", string(b))
+	}
+	list, err := e.st.get("approved_files")
+	if err != nil || list == "" {
+		return false, err
+	}
+	var before []string
+	if err := json.Unmarshal([]byte(list), &before); err != nil {
+		return false, err
+	}
+	set := map[string]bool{}
+	for _, f := range before {
+		set[f] = true
+	}
+	for _, f := range files {
+		if !set[f] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // checkMarkers refuses to run unless both folders carry the same ID. An
@@ -344,18 +395,13 @@ func (e *Engine) scanLocal(ctx context.Context, base map[string]Base) (map[strin
 			return err
 		}
 		rel := filepath.ToSlash(relOS)
-		if ignored(rel) || slices.Contains(e.cfg.Skip, rel) {
+		if ignored(rel) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if d.IsDir() {
-			// Another synced space. Without this, one that is no longer configured
-			// would be uploaded into this one.
-			if _, err := os.Lstat(filepath.Join(p, markerName)); err == nil {
-				return filepath.SkipDir
-			}
 			out[rel] = Local{Dir: true}
 			return nil
 		}
@@ -437,10 +483,6 @@ func (e *Engine) scanRemote(ctx context.Context) (map[string]Remote, error) {
 			if en.Name == "" || en.Name == "." || en.Name == ".." || strings.Contains(en.Name, "/") {
 				cancel(fmt.Errorf("nas returned an invalid name %q in %s", en.Name, dir))
 				return
-			}
-			if slices.Contains(e.cfg.Skip, p) {
-				e.clash[p] = "not synced: a shared space uses this name"
-				continue
 			}
 			if ignored(p) {
 				if en.IsDir() {
@@ -599,6 +641,11 @@ func (e *Engine) apply(ctx context.Context, op Op, deadline time.Time) (conflict
 	switch op.Kind {
 	case Forget:
 		return "", e.st.forget(op.Path)
+	case Keep:
+		if !sameLocal(name, nil) {
+			return "", errChanged
+		}
+		return "", e.st.keep(op.Path)
 	case Record:
 		if op.Local.Dir {
 			return "", e.st.put(op.Path, Base{Dir: true})

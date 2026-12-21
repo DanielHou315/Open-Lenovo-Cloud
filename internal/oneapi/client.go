@@ -62,7 +62,7 @@ func IsAuth(err error) bool {
 type Entry struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
-	Size int64  `json:"size"`
+	Size int64  `json:"size"` // of a directory: recursive in Stat, meaningless in List
 	Time int64  `json:"time"` // modification time, whole seconds
 
 	// Recursive counts, set by Stat on directories only.
@@ -180,9 +180,25 @@ func (c *Client) post(ctx context.Context, module string, body, out any) error {
 }
 
 func (c *Client) file(ctx context.Context, method string, params map[string]any, out any) error {
+	return c.call(ctx, "file", method, params, out)
+}
+
+func (c *Client) call(ctx context.Context, module, method string, params map[string]any, out any) error {
 	return c.withSession(ctx, func(s string) error {
-		return c.post(ctx, "file", map[string]any{"method": method, "session": s, "params": params}, out)
+		return c.post(ctx, module, map[string]any{"method": method, "session": s, "params": params}, out)
 	})
+}
+
+// Group is a space shared by some of the NAS's users.
+type Group struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+func (c *Client) Groups(ctx context.Context) ([]Group, error) {
+	var out []Group
+	err := c.call(ctx, "v1/user", "group_space", map[string]any{"cmd": "list"}, &out)
+	return out, err
 }
 
 // Stat describes one path. It is the only reliable existence check.

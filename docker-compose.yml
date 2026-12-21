@@ -9,14 +9,14 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       OLC_INTERVAL: ${OLC_INTERVAL:-5m}
-      OLC_SPACES: ${OLC_SPACES:-} # shared spaces, like public=public
+      OLC_SPACES: ${OLC_SPACES:-Personal=/} # what to sync; see docs/sync.md
     volumes:
       # Credentials, device identity and sync database. Keep and back up this folder.
       - type: bind
         source: ${XDG_DATA_HOME:-${HOME}/.local/share}/open-lenovo-cloud
         target: /data
         bind: { create_host_path: false }
-      # The synced folder. Share this one from the host.
+      # The local folder, with one subfolder per space. Share it from the host.
       - type: bind
         source: ${OLC_SYNC_DIR:?set OLC_SYNC_DIR to the folder to sync}
         target: /sync

@@ -18,3 +18,15 @@ export LENOVO_ACCESS_TOKEN=""
 export LENOVO_REFRESH_TOKEN=""
 # Optional: JSON file storing credentials and rotated tokens (mode 0600, gitignored)
 export OLC_STATE_FILE=""
+
+# olc-sync in Docker (docs/sync.md). It signs in by itself and needs none of the values above.
+# The local folder; every space gets a subfolder in it
+export OLC_SYNC_DIR=""
+# What to sync, as name=NAS path[:keep],... Paths: / (personal), public, public/<folder>, group/<id>.
+# With :keep, files deleted or moved away locally stay on the NAS.
+export OLC_SPACES="Personal=/"
+# Optional: how often to look for changes on the NAS
+export OLC_INTERVAL="5m"
+# Optional: owner of the local files
+export OLC_UID="1000"
+export OLC_GID="1000"

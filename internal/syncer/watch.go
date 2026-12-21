@@ -4,24 +4,21 @@ import (
 	"context"
 	"io/fs"
 	"path/filepath"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 )
 
 // Watch signals when something under root has changed and then stayed quiet for a
-// moment, except in the top-level folders named in skip. It is only a hint to sync sooner: periodic scans find what it misses.
-func Watch(ctx context.Context, root string, quiet time.Duration, logf func(string, ...any), skip ...string) (<-chan struct{}, error) {
+// moment. It is only a hint to sync sooner: periodic scans find what it misses.
+func Watch(ctx context.Context, root string, quiet time.Duration, logf func(string, ...any)) (<-chan struct{}, error) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
 	}
 	unwanted := func(rel string) bool {
 		rel = filepath.ToSlash(rel)
-		top, _, _ := strings.Cut(rel, "/")
-		return rel == "." || ignored(rel) || slices.Contains(skip, top)
+		return rel == "." || ignored(rel)
 	}
 	add := func(dir string) {
 		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {

@@ -32,6 +32,7 @@ type Kind int
 const (
 	Record         Kind = iota // both sides already match: just remember it
 	Forget                     // gone on both sides
+	Keep                       // gone here on purpose; stays on the NAS
 	SetAside                   // rename the local item to a conflict name
 	MkdirLocal                 //
 	MkdirRemote                //
@@ -45,7 +46,7 @@ const (
 )
 
 func (k Kind) String() string {
-	return [...]string{"record", "forget", "set aside", "create local folder", "create remote folder", "move on NAS",
+	return [...]string{"record", "forget", "keep on NAS only", "set aside", "create local folder", "create remote folder", "move on NAS",
 		"upload", "download", "merge", "delete here", "delete on NAS", "remove local folder"}[k]
 }
 
@@ -70,8 +71,9 @@ func ptr[T any](m map[string]T, k string) *T {
 	return nil
 }
 
-// Plan decides how to bring both sides together. It does no I/O.
-func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base) []Op {
+// Plan decides how to bring both sides together. It does no I/O. With keep, what is
+// deleted or moved away here stays on the NAS and is not downloaded again.
+func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base, keep bool) []Op {
 	set := map[string]bool{}
 	for p := range local {
 		set[p] = true
@@ -99,6 +101,14 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 		return false
 	}
 	delLocal, delRemote := map[string]bool{}, map[string]bool{}
+	stays := map[string]bool{} // on the NAS only, and meant to be
+	goneHere := func(p string) {
+		if keep || base[p].Kept {
+			stays[p] = true
+		} else {
+			delRemote[p] = true
+		}
+	}
 	var uploads []Op
 
 	for _, p := range paths {
@@ -115,7 +125,7 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 			held[p] = true
 			add(SetAside)
 		case (l != nil && l.Dir) || (r != nil && r.Dir):
-			known := b != nil && b.Dir
+			known := b != nil && b.Dir && !(b.Kept && l != nil) // put back here: like new
 			switch {
 			case l != nil && r != nil:
 				if !known {
@@ -126,17 +136,20 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 			case l != nil:
 				add(MkdirRemote)
 			case known:
-				delRemote[p] = true
+				goneHere(p)
 			default:
 				add(MkdirLocal)
 			}
 		default:
 			known := b != nil && !b.Dir
-			lChanged := l != nil && !(known && l.Hash == b.Hash)
+			putBack := known && b.Kept && l != nil
+			lChanged := l != nil && (putBack || !(known && l.Hash == b.Hash))
 			rChanged := r != nil && !(known && r.Size == b.Size && r.Time == b.RemoteTime)
 			switch {
 			case l != nil && r != nil:
 				switch {
+				case putBack && !rChanged && l.Hash == b.Hash:
+					add(Record)
 				case lChanged && rChanged:
 					add(Merge)
 				case lChanged:
@@ -151,7 +164,7 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 			case l != nil: // new here, or edited here and deleted there: the edit wins
 				uploads = append(uploads, op)
 			case known && !rChanged:
-				delRemote[p] = true
+				goneHere(p)
 			default:
 				add(Download)
 			}
@@ -161,9 +174,11 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 	// A file that vanished here while an identical one appeared was renamed.
 	// Moving it on the NAS avoids sending it again.
 	gone := map[string][]string{}
-	for p := range delRemote {
-		if b := base[p]; !b.Dir && b.Size > 0 {
-			gone[b.Hash] = append(gone[b.Hash], p)
+	for _, set := range []map[string]bool{delRemote, stays} {
+		for p := range set {
+			if b := base[p]; !b.Dir && !b.Kept && b.Size > 0 {
+				gone[b.Hash] = append(gone[b.Hash], p)
+			}
 		}
 	}
 	for _, g := range gone {
@@ -175,6 +190,7 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 			from := g[0]
 			gone[up.Local.Hash] = g[1:]
 			delete(delRemote, from)
+			delete(stays, from)
 			ops = append(ops, Op{Kind: MoveRemote, Path: up.Path, From: from, Local: up.Local, Remote: ptr(remote, from)})
 			continue
 		}
@@ -189,6 +205,8 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 		}
 	}
 	keepLocal, keepRemote := map[string]bool{}, map[string]bool{}
+	needLocal := map[string]bool{} // holds something on the NAS that belongs here too
+	movedFrom := map[string]bool{} // something in it was renamed to elsewhere
 	for i := len(paths) - 1; i >= 0; i-- {
 		p := paths[i]
 		l, r := ptr(local, p), ptr(remote, p)
@@ -198,17 +216,34 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 		}
 		if delRemote[p] && r.Dir && keepRemote[p] {
 			delete(delRemote, p)
-			ops = append(ops, Op{Kind: MkdirLocal, Path: p, Remote: r})
+			if needLocal[p] {
+				ops = append(ops, Op{Kind: MkdirLocal, Path: p, Remote: r})
+			} else {
+				stays[p] = true
+			}
+		}
+		if stays[p] && r.Dir && movedFrom[p] && !keepRemote[p] {
+			delete(stays, p) // the empty shell of a renamed folder
+			delRemote[p] = true
+		}
+		if moved[p] || (delRemote[p] && movedFrom[p]) {
+			movedFrom[path.Dir(p)] = true
 		}
 		if l != nil && !delLocal[p] {
 			keepLocal[path.Dir(p)] = true
 		}
 		if r != nil && !delRemote[p] && !moved[p] {
 			keepRemote[path.Dir(p)] = true
+			if !stays[p] || needLocal[p] {
+				needLocal[path.Dir(p)] = true
+			}
 		}
 	}
 
 	for _, p := range paths {
+		if stays[p] && !base[p].Kept && !needLocal[p] {
+			ops = append(ops, Op{Kind: Keep, Path: p, Remote: ptr(remote, p)})
+		}
 		if delLocal[p] {
 			l := local[p]
 			if l.Dir {
@@ -254,15 +289,18 @@ func Plan(local map[string]Local, remote map[string]Remote, base map[string]Base
 	return ops
 }
 
+// manyFiles is how many deletions always need approval, however large the space.
+const manyFiles = 500
+
 func isDelete(k Kind) bool { return k == DeleteLocal || k == DeleteRemote || k == RemoveLocalDir }
 
 // MassDeletion returns the files that would be deleted, and an ID for exactly that
-// set, when a plan deletes everything or more than half of what is tracked. That
-// is what a detached disk or a wrong account looks like.
+// set, when a plan deletes everything, more than half of what is tracked, or very
+// many files. That is what a detached disk or a slip of the hand looks like.
 func MassDeletion(ops []Op, base map[string]Base) (files []string, id string) {
 	tracked := 0
 	for _, b := range base {
-		if !b.Dir {
+		if !b.Dir && !b.Kept {
 			tracked++
 		}
 	}
@@ -274,16 +312,17 @@ func MassDeletion(ops []Op, base map[string]Base) (files []string, id string) {
 		}
 	}
 	n := len(files)
-	if (n >= 2 && n == tracked) || (n >= 5 && 2*n > tracked) {
+	if (n >= 2 && n == tracked) || (n >= 5 && 2*n > tracked) || n >= manyFiles {
 		return files, hex.EncodeToString(h.Sum(nil))[:12]
 	}
 	return nil, ""
 }
 
-// ignored names are never synced, in either direction.
+// ignored names are never synced, in either direction. A marker deeper down is left
+// from when that folder was synced on its own.
 func ignored(rel string) bool {
 	n := path.Base(rel)
-	if path.Dir(rel) == "." && (n == markerName || n == tmpDir || n == trashDir) {
+	if n == markerName || (path.Dir(rel) == "." && (n == tmpDir || n == trashDir)) {
 		return true
 	}
 	switch n {

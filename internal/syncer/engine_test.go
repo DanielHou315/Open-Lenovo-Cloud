@@ -162,6 +162,26 @@ func (r *rig) want(files map[string]string) {
 	}
 }
 
+// wantKept checks that both sides match, apart from what is marked as kept.
+func (r *rig) wantKept() {
+	r.t.Helper()
+	l, m := r.trees()
+	base, err := r.e.st.load()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for p := range m {
+		if _, here := l[p]; !here && base[p].Kept {
+			delete(m, p)
+		} else if base[p].Kept {
+			r.t.Fatalf("%s is here, but marked as kept", p)
+		}
+	}
+	if !reflect.DeepEqual(l, m) {
+		r.t.Fatalf("sides differ\nlocal: %q\nNAS:   %q", l, m)
+	}
+}
+
 func (r *rig) trashed() []string {
 	var out []string
 	_ = filepath.WalkDir(filepath.Join(r.root, trashDir), func(p string, d fs.DirEntry, err error) error {
@@ -224,54 +244,159 @@ func TestDeletesGoToTrash(t *testing.T) {
 	}
 }
 
-func TestSpacesStayApart(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Skip = []string{"shared"} })
-	cfg := r.cfg
-	cfg.Root, cfg.Remote, cfg.Skip, cfg.DBFile = filepath.Join(r.root, "shared"), "public", nil, r.cfg.DBFile+"2"
-	os.Mkdir(cfg.Root, 0o755)
-	shared, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
+func TestKeep(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Keep = true })
+	for _, f := range []string{"tv/show/1", "tv/show/2", "film", "stay"} {
+		r.rwrite(f, f)
 	}
-	defer shared.Close()
-	r.nas.files["public/theirs"] = &node{data: "theirs", time: 1}
-	both := func() Result {
-		t.Helper()
-		var res Result
-		for range 3 {
-			res = r.cycle()
-			if _, err := shared.Cycle(context.Background()); err != nil {
-				t.Fatal(err)
+	r.settle()
+	os.RemoveAll(filepath.Join(r.root, "tv"))
+	os.Remove(filepath.Join(r.root, "film"))
+	r.settle() // even though most files went: nothing is deleted, so nothing needs approval
+	r.restart()
+	r.settle()
+	l, m := r.trees()
+	if len(l) != 1 || len(m) != 6 || len(r.nas.recycled) != 0 {
+		t.Fatalf("local %q\nNAS %q", l, m)
+	}
+
+	// New and edited files on the NAS still arrive; the kept ones next to them do not.
+	r.rwrite("tv/show/3", "3")
+	r.rwrite("film", "film, better")
+	r.settle()
+	if l, _ = r.trees(); l["tv/show/3"] != "3" || l["film"] != "film, better" || l["tv/show/1"] != "" {
+		t.Fatalf("local %q", l)
+	}
+
+	// Going back to two-way must not catch up on the deletions.
+	r.e.cfg.Keep = false
+	r.settle()
+	os.RemoveAll(filepath.Join(r.root, "tv"))
+	r.settle()
+	l, m = r.trees()
+	if m["tv/show/1"] == "" || m["tv/show/3"] != "" || l["tv"] != "" {
+		t.Fatalf("local %q\nNAS %q", l, m)
+	}
+
+	// Asking for them brings them back.
+	if n, err := Fetch(r.cfg.DBFile, "tv/show"); n != 2 || err != nil {
+		t.Fatal(n, err)
+	}
+	r.settle()
+	r.settle()
+	r.want(nil)
+	if l, _ = r.trees(); l["tv/show/1"] == "" {
+		t.Fatalf("local %q", l)
+	}
+}
+
+func TestKeepStillRenames(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Keep = true })
+	r.write("old/a", "a")
+	r.write("old/sub/b", "b")
+	r.settle()
+	sent := r.nas.received()
+	os.Rename(filepath.Join(r.root, "old"), filepath.Join(r.root, "new"))
+	r.settle()
+	r.want(map[string]string{"new": "<dir>", "new/a": "a", "new/sub": "<dir>", "new/sub/b": "b"})
+	if r.nas.received() != sent {
+		t.Fatal("sent again")
+	}
+}
+
+func TestKeptFilePutBack(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Keep = true })
+	for _, f := range []string{"same", "edited", "deleted there"} {
+		r.write(f, f)
+	}
+	r.settle()
+	aside := t.TempDir()
+	for _, f := range []string{"same", "edited", "deleted there"} {
+		os.Rename(filepath.Join(r.root, f), filepath.Join(aside, f))
+	}
+	r.settle()
+	r.rremove("deleted there")
+	for _, f := range []string{"same", "deleted there"} {
+		os.Rename(filepath.Join(aside, f), filepath.Join(r.root, f))
+	}
+	r.write("edited", "new text")
+	r.settle()
+	r.settle()
+	r.wantKept()
+	r.want(map[string]string{"same": "same", "edited": "new text", "deleted there": "deleted there"})
+}
+
+func TestManyDeletionsWait(t *testing.T) {
+	base, remote, local := map[string]Base{}, map[string]Remote{}, map[string]Local{}
+	for i := range 3000 {
+		p := fmt.Sprint(i)
+		base[p], remote[p] = Base{Size: 1, Hash: p, RemoteTime: 1}, Remote{Size: 1, Time: 1}
+		if i >= manyFiles {
+			local[p] = Local{Size: 1, Hash: p}
+		}
+	}
+	if files, id := MassDeletion(Plan(local, remote, base, false), base); id == "" || len(files) != manyFiles {
+		t.Fatal("not held back")
+	}
+	if _, id := MassDeletion(Plan(local, remote, base, true), base); id != "" {
+		t.Fatal("held back although nothing would be deleted")
+	}
+	local["0"] = Local{Size: 1, Hash: "0"}
+	if _, id := MassDeletion(Plan(local, remote, base, false), base); id != "" {
+		t.Fatal("held back too early")
+	}
+}
+
+func TestInterruptedDeletionKeepsItsApproval(t *testing.T) {
+	r := newRig(t)
+	for i := range 20 {
+		r.write(fmt.Sprint(i), fmt.Sprint("v", i))
+	}
+	r.settle()
+	for i := range 19 {
+		os.Remove(filepath.Join(r.root, fmt.Sprint(i)))
+	}
+	id := r.cycle().DeleteID
+	if err := Approve(r.cfg.DBFile, id); id == "" || err != nil {
+		t.Fatal(id, err)
+	}
+	n := 0
+	r.nas.setHook(func(kind, _ string) string {
+		if kind == "managedelete" {
+			if n++; n > 3 {
+				return "drop"
 			}
 		}
-		return res
+		return ""
+	})
+	_, _ = r.e.Cycle(context.Background())
+	r.nas.setHook(nil)
+	if res := r.cycle(); res.DeleteID != "" {
+		t.Fatal("asks again for the rest")
 	}
-	r.write("mine", "mine")
-	r.write("shared/new", "new")
-	both()
-	if b, _ := os.ReadFile(filepath.Join(r.root, "shared/theirs")); string(b) != "theirs" {
-		t.Fatalf("not downloaded: %q", b)
+	r.settle()
+	r.want(map[string]string{"19": "v19"})
+}
+
+func TestOldDatabaseIsUpgraded(t *testing.T) {
+	r := newRig(t)
+	r.write("a", "a")
+	r.settle()
+	if _, err := r.e.st.db.Exec(`ALTER TABLE base DROP COLUMN kept`); err != nil {
+		t.Fatal(err)
 	}
-	if r.nas.files["public/new"] == nil || r.nas.files["/mine"] == nil {
-		t.Fatal("not uploaded")
-	}
-	check := func() {
-		t.Helper()
-		if r.nas.files["/shared"] != nil || r.nas.files["public/mine"] != nil {
-			t.Fatal("files ended up in the wrong space")
-		}
-	}
-	check()
-	// No longer configured: the folder stays behind and must not move into the personal space.
-	r.e.cfg.Skip = nil
-	both()
-	check()
-	// A personal folder of the same name is left alone, and reported.
-	r.e.cfg.Skip = []string{"shared"}
-	r.rwrite("shared/x", "x")
-	if res := both(); res.Failed["shared"] == "" || r.nas.files["/shared/x"] == nil {
-		t.Fatalf("name clash: %+v", res)
-	}
+	r.restart()
+	r.settle()
+	r.want(map[string]string{"a": "a"})
+}
+
+func TestLeftoverMarkerIsHarmless(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Remote = "public" })
+	r.rwrite("films/"+markerName, "from when only films was synced")
+	r.rwrite("films/a", "a")
+	r.settle()
+	r.settle()
+	r.want(map[string]string{"films": "<dir>", "films/a": "a"})
 }
 
 func TestMistypedSpaceIsNotCreated(t *testing.T) {
@@ -720,6 +845,7 @@ func TestRandomised(t *testing.T) {
 				if seed%2 == 1 {
 					c.Remote = "public"
 				}
+				c.Keep = seed%4 >= 2
 			})
 			r.nas.rng = rand.New(rand.NewSource(int64(seed) + 1e6))
 			names := []string{"a", "b.txt", "d/a", "d/b.txt", "d/e/c", "f/a", "f", "d/e"}
@@ -822,9 +948,15 @@ func TestRandomised(t *testing.T) {
 						t.Fatalf("never settles: %+v", res)
 					}
 				}
-				r.want(nil)
+				r.wantKept()
 				have := map[string]bool{}
-				l, _ := r.trees()
+				l, m := r.trees()
+				for _, c := range m {
+					have[c] = true
+				}
+				if r.cfg.Keep && len(r.nas.asked) > 0 {
+					t.Fatalf("deleted on the NAS: %q", r.nas.asked)
+				}
 				for _, c := range l {
 					have[c] = true
 				}
