@@ -35,7 +35,8 @@ func mode(keep bool) string {
 	return "two-way"
 }
 
-// parseSpaces reads OLC_SPACES: comma-separated name=NAS path[:keep] entries.
+// parseSpaces reads OLC_SPACES, which older versions used: comma-separated
+// name=NAS path[:keep] entries. It now only seeds the spaces file.
 func parseSpaces(v string) ([]*space, error) {
 	var out []*space
 	for _, item := range strings.Split(v, ",") {
@@ -44,30 +45,38 @@ func parseSpaces(v string) ([]*space, error) {
 		}
 		name, remote, _ := strings.Cut(item, "=")
 		remote, keep := strings.CutSuffix(remote, ":keep")
-		if remote != "/" {
-			remote = strings.TrimSuffix(remote, "/")
+		if err := addTo(&out, &space{Name: name, Remote: remote, Keep: keep}); err != nil {
+			return nil, fmt.Errorf("OLC_SPACES: %w", err)
 		}
-		if name == "" || name[0] == '.' || strings.ContainsAny(name, `/\?#%`) {
-			return nil, fmt.Errorf("OLC_SPACES: %q is not usable as a folder name", name)
-		}
-		if remote == "" || remote[0] == '.' || path.Clean(remote) != remote {
-			return nil, fmt.Errorf("OLC_SPACES: %q must look like name=/, name=public or name=public/folder", item)
-		}
-		for _, o := range out {
-			if strings.EqualFold(o.Name, name) {
-				return nil, fmt.Errorf("OLC_SPACES: the name %q is used twice", name)
-			}
-			a, b := strings.TrimSuffix(remote, "/")+"/", strings.TrimSuffix(o.Remote, "/")+"/"
-			if strings.HasPrefix(a, b) || strings.HasPrefix(b, a) {
-				return nil, fmt.Errorf("OLC_SPACES: %s and %s overlap", o.Remote, remote)
-			}
-		}
-		out = append(out, &space{Name: name, Remote: remote, Keep: keep})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("OLC_SPACES names nothing to sync")
 	}
 	return out, nil
+}
+
+// addTo checks a space against the rules and the others, and appends it.
+func addTo(spaces *[]*space, s *space) error {
+	if s.Remote != "/" {
+		s.Remote = strings.TrimSuffix(s.Remote, "/")
+	}
+	if s.Name == "" || s.Name[0] == '.' || strings.ContainsAny(s.Name, `/\?#%= `) {
+		return fmt.Errorf("%q is not usable as a folder name", s.Name)
+	}
+	if s.Remote == "" || s.Remote[0] == '.' || path.Clean(s.Remote) != s.Remote {
+		return fmt.Errorf("%q is not a NAS path like /, public, public/folder or group/<id>", s.Remote)
+	}
+	for _, o := range *spaces {
+		if strings.EqualFold(o.Name, s.Name) {
+			return fmt.Errorf("the name %q is used twice", s.Name)
+		}
+		a, b := strings.TrimSuffix(s.Remote, "/")+"/", strings.TrimSuffix(o.Remote, "/")+"/"
+		if strings.HasPrefix(a, b) || strings.HasPrefix(b, a) {
+			return fmt.Errorf("%s and %s overlap", o.Remote, s.Remote)
+		}
+	}
+	*spaces = append(*spaces, s)
+	return nil
 }
 
 // prepare creates the local folder of a space that is synced for the first time.
@@ -85,7 +94,7 @@ func (s *space) prepare(data, root string) error {
 		return err
 	}
 	if len(es) > 0 { // these files would be uploaded, maybe to where other people see them
-		return fmt.Errorf("%s already has files in it; empty it or choose another name in OLC_SPACES", dir)
+		return fmt.Errorf("%s already has files in it; empty it, or remove this space and add it under another name", dir)
 	}
 	return nil
 }
@@ -205,20 +214,36 @@ func discover(ctx context.Context, api *oneapi.Client) (found, error) {
 	return out, nil
 }
 
+func readFound(data string) (found, error) {
+	var f found
+	b, err := os.ReadFile(foundFile(data))
+	if errors.Is(err, fs.ErrNotExist) {
+		return f, errors.New("the NAS has not been looked at yet; try again a minute after the sync has connected")
+	}
+	if err != nil {
+		return f, err
+	}
+	return f, json.Unmarshal(b, &f)
+}
+
+// has tells whether a NAS path was among the folders found, or inside one of them
+// below the depth that is listed.
+func (f found) has(p string) bool {
+	for _, d := range f.Folders {
+		if d.Path == p || (!d.Top && strings.HasPrefix(p, d.Path+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
 func showSpaces(data string) error {
 	s, err := readStatus(data)
 	if err != nil {
 		return err
 	}
-	b, err := os.ReadFile(foundFile(data))
-	if errors.Is(err, fs.ErrNotExist) {
-		return errors.New("the NAS has not been looked at yet; try again a minute after the sync has connected")
-	}
+	f, err := readFound(data)
 	if err != nil {
-		return err
-	}
-	var f found
-	if err := json.Unmarshal(b, &f); err != nil {
 		return err
 	}
 	fmt.Printf("On the NAS, as of %s:\n\n%10s %8s  %s\n", f.Updated.Local().Format(time.DateTime), "SIZE", "FILES", "PATH")
@@ -237,7 +262,8 @@ func showSpaces(data string) error {
 		}
 		fmt.Printf("%10s %8d  %s%s%s\n", size(d.Size), d.Files, indent, d.Path, note)
 	}
-	fmt.Println("\nChoose what to sync with OLC_SPACES, for example: OLC_SPACES=\"Me=/,Public=public\"")
+	fmt.Println("\nSync another:  olc-sync add <name> <NAS path> [--keep]     for example: olc-sync add Films public/films")
+	fmt.Println("Stop one:      olc-sync remove <name>, or pause <name> to keep it listed")
 	return nil
 }
 

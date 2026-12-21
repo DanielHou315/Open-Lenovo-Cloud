@@ -3,9 +3,6 @@
 # --- olc-sync: docker-compose.yml reads these; see docs/sync.md ---
 # The local folder; it must exist. Every space gets a subfolder in it.
 export OLC_SYNC_DIR="/srv/LenovoCloud"
-# What to sync, as name=NAS path[:keep],... Paths: / (personal), public, public/<folder>, group/<id>.
-# With :keep, files deleted or moved away locally stay on the NAS.
-export OLC_SPACES="Personal=/,Public=public"
 # How often to look for changes on the NAS
 export OLC_INTERVAL="5m"
 # Owner of the local files
@@ -15,6 +12,9 @@ export OLC_GID="1000"
 export TZ="UTC"
 # Optional: credentials and databases go to $XDG_DATA_HOME/open-lenovo-cloud (default ~/.local/share)
 # export XDG_DATA_HOME="$HOME/.local/share"
+# Optional: what to sync is in $XDG_CONFIG_HOME/open-lenovo-cloud/spaces.conf (default ~/.config);
+# change it with `olc-sync add` and `olc-sync remove`
+# export XDG_CONFIG_HOME="$HOME/.config"
 # --- end of olc-sync ---
 
 # The rest is only for the olc-vpn diagnostics. olc-sync signs in with `olc-sync login` instead.
