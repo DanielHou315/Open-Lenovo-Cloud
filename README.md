@@ -1,15 +1,14 @@
 # Open Lenovo Cloud
 
-> **A native Apple Silicon macOS client for Lenovo Personal Cloud (联想个人云 / 联想家庭存储) NAS devices,
-> replacing the Intel-only official app before Rosetta 2 goes away.**
+> **A Linux client for Lenovo Personal Cloud (联想个人云 / 联想家庭存储) NAS devices: two-way folder sync
+> from a Docker container, replacing the Intel-only official Mac app.**
 
 Private project. The official Mac client (v2.0.6, `com.lenovo.smartpan`) is x86_64 only and
-unmaintained. This repo documents its protocol and builds a replacement that keeps the device usable
-on this Mac, and adds what the original never had (Finder integration, sync, cloud-independent
-access).
+unmaintained. This repo documents its protocol and builds a replacement that runs on a Linux server
+and syncs the device's files to an ordinary folder. Other computers reach that folder over SMB.
 
-**Status:** working prototype. `olc-sync` keeps a local folder in sync with the NAS from a Docker
-container, tested against a live device: see [docs/sync.md](docs/sync.md). Background is in
+**Status:** working prototype. `olc-sync` keeps the personal, public and group spaces of the NAS
+in sync with a local folder, tested against a live device: see [docs/sync.md](docs/sync.md). Background is in
 [docs/feasibility.md](docs/feasibility.md).
 
 ## What is known

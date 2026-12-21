@@ -1,12 +1,18 @@
 # olc-sync: a synced folder for a Lenovo Personal Cloud NAS
 
-`olc-sync` keeps one local folder and one Lenovo account's files in sync, in both directions, through
+`olc-sync` keeps a local folder and one Lenovo account's files in sync, in both directions, through
 the MemeNet VPN. The folder is an ordinary one: share it over SMB from the host if you like.
 
 ## Setup
 
+Put the settings in `.envrc` (see `.envrc.example`), or export them:
+
 ```sh
-export OLC_SYNC_DIR=/path/to/folder           # or put it in .env next to docker-compose.yml
+export OLC_SYNC_DIR=/path/to/folder
+export OLC_SPACES="Me=/,Public=public"
+```
+
+```sh
 mkdir -p "$OLC_SYNC_DIR"
 mkdir -p -m 700 "${XDG_DATA_HOME:-$HOME/.local/share}/open-lenovo-cloud"
 docker compose build
@@ -15,29 +21,56 @@ docker compose up -d
 docker compose exec olc-sync olc-sync status
 ```
 
-The files belong to user 1000 unless `OLC_UID` and `OLC_GID` say otherwise.
+After changing a setting, run `docker compose up -d` again.
 
-`${XDG_DATA_HOME:-~/.local/share}/open-lenovo-cloud` holds the credentials (`session.json`), the sync
-database and `machine-id`. **Keep `machine-id`.** Every new one registers another device with the
-Lenovo account, and after several the account refuses new ones (`ret=203`).
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `OLC_SYNC_DIR` | The local folder. Every space gets a subfolder in it. | required |
+| `OLC_SPACES` | What to sync, see below. | `Personal=/` |
+| `OLC_INTERVAL` | How often to look for changes on the NAS. | `5m` |
+| `OLC_UID`, `OLC_GID` | Owner of the local files. | `1000` |
+| `XDG_DATA_HOME` | Its `open-lenovo-cloud` folder holds credentials and databases. | `~/.local/share` |
 
-## Shared spaces
+That data folder contains `session.json` (credentials), one `sync.<name>.db` per space, and
+`machine-id`. **Keep `machine-id`.** Every new one registers another device with the Lenovo account,
+and after several the account refuses new ones (`ret=203`).
 
-By default only the personal space is synced. The public space and group spaces are separate folders on
-the NAS, so name the ones you want in `OLC_SPACES`, as `local folder=NAS path`:
+## Commands
+
+Run them with `docker compose exec olc-sync olc-sync <command>`.
+
+| Command | Meaning |
+| --- | --- |
+| `status` | What every space is doing, and any problems. `--check` exits with an error if something needs attention. |
+| `spaces` | The folders on the NAS with their sizes, and which are synced. Refreshed on connecting, at most hourly. |
+| `pause <space>`, `resume <space>` | Switch one space off and on. Lasts across restarts. |
+| `approve <id>` | Allow a large deletion that is being held back. |
+| `fetch <space> [path]` | Download again what a `keep` space has on the NAS only. |
+| `login` | Sign in, or sign in again. |
+
+## Choosing what to sync
+
+The NAS keeps your personal space, the public space and group spaces apart. `olc-sync spaces` lists
+them. `OLC_SPACES` holds the ones to sync, separated by commas, as `name=NAS path`:
 
 ```sh
-OLC_SPACES="public=public"                                    # the whole public space
-OLC_SPACES="Films=public/films,Family=group/<id>"             # one folder of it, and a group space
+OLC_SPACES="Me=/,Public=public"                               # personal and public space
+OLC_SPACES="Me=/,Films=public/films:keep,Family=group/<id>"   # one public folder, and a group space
 ```
 
-Each becomes a subfolder of the synced folder, with its own database, marker and deletion check.
+Each becomes the subfolder `name`, with its own database, marker and deletion check.
 
-- **It is a full, two-way copy.** Check the size first, and remember that deleting a file here deletes
-  it for everyone who uses that space.
-- Everyone who can see the space also sees a small `.olc-sync` file in it.
+- **These are full copies.** Check the size first.
+- **Two-way is the default.** Deleting or moving away a file here also deletes it on the NAS, for
+  everyone who uses that space.
+- **`:keep`** leaves the NAS copy alone when a file is deleted or moved away here, and does not download
+  it again. Use it to take files over into another library. Everything else stays two-way: new files,
+  edits and renames go both ways, and deletions on the NAS arrive here. If a kept file changes on the
+  NAS, the new version is downloaded. Switching back to two-way does not delete what was kept.
+- To stop syncing a space, pause it or remove its entry. Its local files stay. If you add the entry
+  back, it continues where it was, and **catches up on deletions made meanwhile**.
 - The local subfolder must be new or empty the first time, so that private files are never published.
-- After removing an entry from `OLC_SPACES`, its local folder stays as it is and is no longer synced.
+- Everyone who can see a space also sees a small `.olc-sync` file in it.
 - Large spaces take minutes to list, so they are checked less often than `OLC_INTERVAL`.
 
 ## What to expect
@@ -45,12 +78,12 @@ Each becomes a subfolder of the synced folder, with its own database, marker and
 - Local changes start syncing within seconds. Changes on the NAS are found by listing it every
   `OLC_INTERVAL` (default 5 minutes), because the NAS offers no usable change feed.
 - **Deleted and replaced files are kept.** Deletions here go to the NAS recycle bin. Files deleted or
-  replaced here by a change on the NAS go to `.olc-trash` in the folder, for 30 days. A version on the
+  replaced here by a change on the NAS go to `.olc-trash` in the space's folder, for 30 days. A version on the
   NAS that is replaced by an edit made here is not kept.
 - **Edited on both sides:** the NAS version keeps the name, the local one becomes
   `name (conflict <time>).ext`, and both are synced. An edit beats a deletion.
-- **Large deletions wait.** If a run would delete everything, or at least five files that make up more
-  than half, it holds the deletions back until `olc-sync approve <id>`. The rest keeps syncing.
+- **Large deletions wait.** A run holds its deletions back until `olc-sync approve <id>` if they are all
+  files, more than half of them (and at least five), or 500 or more. The rest keeps syncing.
 - Not synced: links, `.DS_Store`, `Thumbs.db`, `desktop.ini`, and Office lock files (`~$*`, `.~lock.*`).
 - Modification times set here are not kept on the NAS, which stamps files itself.
 
@@ -58,8 +91,8 @@ Each becomes a subfolder of the synced folder, with its own database, marker and
 
 Both sides carry a `.olc-sync` file with the same ID. If one is missing, the disk may not be mounted,
 or the login may be for another account, and syncing would look like a mass deletion. Fix the cause.
-To deliberately start over with a different folder, stop the container and remove `sync.db*` from the
-data folder; both sides are then merged, and nothing is deleted.
+To deliberately start over with an empty folder, stop the container and remove `sync.<name>.db*` from
+the data folder; everything is then downloaded again, and nothing is deleted.
 
 ## How it works
 
@@ -88,5 +121,6 @@ OLC_TEST_SEEDS=1500 go test -run Randomised ./internal/syncer   # more random hi
 ```
 
 `internal/syncer` runs against a fake NAS with the real one's quirks. `TestRandomised` edits both
-sides over a failing connection and checks that they converge and no version is lost. The TUN test
+sides over a failing connection and checks that they converge and no version is lost. Half of the runs use
+`keep`, where it also checks that nothing is deleted on the NAS. The TUN test
 skips itself without `CAP_NET_ADMIN` and `/dev/net/tun`.
