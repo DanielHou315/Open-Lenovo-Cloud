@@ -1,0 +1,1023 @@
+// Package syncer keeps a local folder and a NAS folder in sync, in both
+// directions, over a slow and unreliable link. See docs/sync.md.
+package syncer
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/DanielHou315/open-lenovo-cloud/internal/oneapi"
+)
+
+const (
+	markerName = ".olc-sync"
+	tmpDir     = ".olc-tmp"
+	trashDir   = ".olc-trash"
+
+	maxChunk   = 16 << 20
+	firstChunk = 1 << 20
+)
+
+var (
+	// ErrMarker means one side is not the folder that was synced before.
+	ErrMarker = errors.New("sync marker missing or different")
+
+	errChanged = errors.New("changed while syncing; will look again")
+	errSlice   = errors.New("continues in the next run")
+)
+
+// Config sets up an Engine. Zero values get defaults.
+type Config struct {
+	Root   string // local folder
+	DBFile string
+	API    *oneapi.Client
+	Logf   func(string, ...any)
+
+	Settle       time.Duration // a file modified more recently than this is still being written
+	Slice        time.Duration // long transfers pause after this, so new changes get noticed
+	ChunkTarget  time.Duration // chunk size adapts to take about this long
+	ChunkTimeout time.Duration
+	IdleTimeout  time.Duration // a download that receives nothing for this long is dead
+	TrashKeep    time.Duration
+	MinFree      int64 // bytes to leave free on the local disk
+	Transfers    int
+	MinChunk     int64
+	Backoff      time.Duration // first wait after a file fails; doubles each time
+}
+
+func (c *Config) defaults() {
+	def := func(d *time.Duration, v time.Duration) {
+		if *d == 0 {
+			*d = v
+		}
+	}
+	def(&c.Settle, 3*time.Second)
+	def(&c.Slice, 10*time.Minute)
+	def(&c.ChunkTarget, 20*time.Second)
+	def(&c.ChunkTimeout, 3*time.Minute)
+	def(&c.IdleTimeout, time.Minute)
+	def(&c.Backoff, time.Minute)
+	def(&c.TrashKeep, 30*24*time.Hour)
+	if c.MinFree == 0 {
+		c.MinFree = 1 << 30
+	}
+	if c.MinChunk == 0 {
+		c.MinChunk = 256 << 10
+	}
+	if c.Transfers == 0 {
+		c.Transfers = 3
+	}
+	if c.Logf == nil {
+		c.Logf = func(string, ...any) {}
+	}
+}
+
+// Engine runs sync cycles. It is not safe for concurrent use.
+type Engine struct {
+	cfg      Config
+	st       *store
+	chunkMu  sync.Mutex
+	chunk    int64
+	failMu   sync.Mutex
+	failures map[string]*failure
+}
+
+type failure struct {
+	count int
+	next  time.Time
+	msg   string
+}
+
+// Result summarises a cycle.
+type Result struct {
+	Tracked   int               `json:"tracked_files"`
+	Done      int               `json:"changes_applied"`
+	Waiting   int               `json:"changes_waiting"`       // still in transfer, busy or backing off
+	Paused    int               `json:"transfers_paused"`      // subset of Waiting: resume right away
+	Conflicts []string          `json:"conflicts,omitempty"`   // new conflict copies
+	Failed    map[string]string `json:"failed,omitempty"`      // path -> reason
+	Deletions []string          `json:"deletions,omitempty"`   // held back until approved
+	DeleteID  string            `json:"deletion_id,omitempty"` // what to approve
+}
+
+func New(cfg Config) (*Engine, error) {
+	cfg.defaults()
+	st, err := openStore(cfg.DBFile)
+	if err != nil {
+		return nil, err
+	}
+	return &Engine{cfg: cfg, st: st, chunk: firstChunk, failures: map[string]*failure{}}, nil
+}
+
+func (e *Engine) Close() error { return e.st.db.Close() }
+
+// SetAPI replaces the NAS connection.
+func (e *Engine) SetAPI(api *oneapi.Client) { e.cfg.API = api }
+
+// Approve allows the held-back deletion with this ID, once.
+func Approve(dbFile, id string) error {
+	st, err := openStore(dbFile)
+	if err != nil {
+		return err
+	}
+	defer st.db.Close()
+	return st.set("approved_deletion", id)
+}
+
+func (e *Engine) abs(rel string) string { return filepath.Join(e.cfg.Root, filepath.FromSlash(rel)) }
+
+func isNet(err error) bool {
+	var ae *oneapi.Error
+	var pe *fs.PathError
+	var le *os.LinkError
+	switch {
+	case err == nil, errors.Is(err, errChanged), errors.Is(err, errSlice), errors.Is(err, oneapi.ErrUploadGone),
+		errors.As(err, &pe), errors.As(err, &le), errors.Is(err, fs.ErrNotExist), errors.Is(err, errLocal):
+		return false
+	case oneapi.IsAuth(err):
+		return true
+	case errors.As(err, &ae):
+		return false
+	}
+	return true
+}
+
+var errLocal = errors.New("local problem")
+
+// Cycle compares both sides once and applies the differences. An error means the
+// connection or a safety check failed, and nothing is assumed about unseen files.
+func (e *Engine) Cycle(ctx context.Context) (Result, error) {
+	var res Result
+	if err := e.checkMarkers(ctx); err != nil {
+		return res, err
+	}
+	base, err := e.st.load()
+	if err != nil {
+		return res, err
+	}
+	local, err := e.scanLocal(ctx, base)
+	if err != nil {
+		return res, fmt.Errorf("scan local folder: %w", err)
+	}
+	remote, err := e.scanRemote(ctx)
+	if err != nil {
+		return res, fmt.Errorf("scan NAS: %w", err)
+	}
+	for _, l := range local {
+		if l.Busy {
+			res.Waiting++
+		}
+	}
+
+	ops := Plan(local, remote, base)
+	if files, id := MassDeletion(ops, base); id != "" {
+		ok, err := e.st.get("approved_deletion")
+		if err != nil {
+			return res, err
+		}
+		if ok != id {
+			res.Deletions, res.DeleteID = files, id
+			kept := ops[:0]
+			for _, op := range ops {
+				if !isDelete(op.Kind) {
+					kept = append(kept, op)
+				}
+			}
+			ops = kept
+			e.cfg.Logf("holding back %d deletions until approved (%s)", len(files), id)
+		}
+	}
+
+	if err := e.run(ctx, ops, &res); err != nil {
+		return res, err
+	}
+	e.purgeTrash()
+	res.Failed = map[string]string{}
+	e.failMu.Lock()
+	for p, f := range e.failures {
+		res.Failed[p] = f.msg
+	}
+	e.failMu.Unlock()
+	base, err = e.st.load()
+	for _, b := range base {
+		if !b.Dir {
+			res.Tracked++
+		}
+	}
+	return res, err
+}
+
+// checkMarkers refuses to run unless both folders carry the same ID. An
+// unmounted disk or another account would otherwise look like mass deletion.
+func (e *Engine) checkMarkers(ctx context.Context) error {
+	want, err := e.st.get("marker")
+	if err != nil {
+		return err
+	}
+	fi, err := os.Stat(e.cfg.Root)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrMarker, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%w: %s is not a folder", ErrMarker, e.cfg.Root)
+	}
+	lb, err := os.ReadFile(e.abs(markerName))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	here, there := strings.TrimSpace(string(lb)), ""
+	ctx, cancel := context.WithTimeout(ctx, e.cfg.IdleTimeout) // Open has no limit of its own
+	defer cancel()
+	if rc, err := e.cfg.API.Open(ctx, "/"+markerName, 0); err == nil {
+		b, rerr := io.ReadAll(io.LimitReader(rc, 256))
+		rc.Close()
+		if rerr != nil {
+			return rerr
+		}
+		there = strings.TrimSpace(string(b))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if want != "" {
+		if here != want {
+			return fmt.Errorf("%w in the local folder %s", ErrMarker, e.cfg.Root)
+		}
+		if there != want {
+			return fmt.Errorf("%w on the NAS", ErrMarker)
+		}
+		return nil
+	}
+
+	// First run with this database.
+	id := there
+	if id == "" {
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		id = hex.EncodeToString(b[:])
+	}
+	if here != "" && here != id {
+		return fmt.Errorf("%w: %s was synced with another NAS", ErrMarker, e.cfg.Root)
+	}
+	if there == "" {
+		data := []byte(id + "\n")
+		if _, err := e.cfg.API.UploadChunk(ctx, oneapi.Chunk{Dir: "/", Name: markerName, Total: int64(len(data)), Data: data}); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(e.abs(markerName), []byte(id+"\n"), 0o644); err != nil {
+		return err
+	}
+	return e.st.set("marker", id)
+}
+
+func hashFile(ctx context.Context, name string) (string, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	buf := make([]byte, 1<<20)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, err := f.Read(buf)
+		h.Write(buf[:n])
+		if err == io.EOF {
+			return hex.EncodeToString(h.Sum(nil)), nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
+func (e *Engine) scanLocal(ctx context.Context, base map[string]Base) (map[string]Local, error) {
+	out := map[string]Local{}
+	err := filepath.WalkDir(e.cfg.Root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && p != e.cfg.Root {
+				return nil // deleted while scanning
+			}
+			return err // never mistake an unreadable folder for an empty one
+		}
+		if p == e.cfg.Root {
+			return nil
+		}
+		relOS, err := filepath.Rel(e.cfg.Root, p)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(relOS)
+		if ignored(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			out[rel] = Local{Dir: true}
+			return nil
+		}
+		fi, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			out[rel] = Local{Other: true}
+			return nil
+		}
+		l := Local{Size: fi.Size(), MTime: fi.ModTime().UnixNano()}
+		if b, ok := base[rel]; ok && !b.Dir && b.Size == l.Size && b.LocalMTime == l.MTime {
+			l.Hash = b.Hash
+		} else if age := time.Since(fi.ModTime()); age >= 0 && age < e.cfg.Settle {
+			l.Busy = true
+		} else if l.Hash, err = hashFile(ctx, p); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			e.cfg.Logf("cannot read %s: %v", rel, err)
+			l.Busy = true
+		} else if !sameLocal(p, &l) {
+			l.Busy = true
+		}
+		out[rel] = l
+		return nil
+	})
+	return out, err
+}
+
+// sameLocal reports whether the file still looks as scanned (nil: absent).
+func sameLocal(name string, l *Local) bool {
+	fi, err := os.Lstat(name)
+	if l == nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	return err == nil && fi.Mode().IsRegular() && fi.Size() == l.Size && fi.ModTime().UnixNano() == l.MTime
+}
+
+func (e *Engine) scanRemote(ctx context.Context) (map[string]Remote, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		out = map[string]Remote{}
+		sem = make(chan struct{}, 4)
+	)
+	var walk func(rel string)
+	walk = func(rel string) {
+		defer wg.Done()
+		sem <- struct{}{}
+		defer func() { <-sem }()
+		if ctx.Err() != nil {
+			return
+		}
+		dir := path.Join("/", rel)
+		es, err := e.cfg.API.List(ctx, dir)
+		if err == nil && len(es) == 0 {
+			// A folder that is missing or unreadable also lists as empty.
+			var st oneapi.Entry
+			if st, err = e.cfg.API.Stat(ctx, dir); err == nil && st.Files+st.Dirs > 0 {
+				err = fmt.Errorf("nas listed %s as empty, but it is not", dir)
+			}
+		}
+		if err != nil {
+			cancel(err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		self := out[rel]
+		for _, en := range es {
+			p := path.Join(rel, en.Name)
+			if en.Name == "" || en.Name == "." || en.Name == ".." || strings.Contains(en.Name, "/") {
+				cancel(fmt.Errorf("nas returned an invalid name %q in %s", en.Name, dir))
+				return
+			}
+			if ignored(p) {
+				if en.IsDir() {
+					self.IgnoredDirs++
+				} else {
+					self.IgnoredFiles++
+				}
+				continue
+			}
+			if en.IsDir() {
+				out[p] = Remote{Dir: true}
+				wg.Add(1)
+				go walk(p)
+			} else {
+				out[p] = Remote{Size: en.Size, Time: en.Time}
+			}
+		}
+		if rel != "" {
+			self.Dir = true
+			out[rel] = self
+		}
+	}
+	wg.Add(1)
+	go walk("")
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	deadline := time.Now().Add(e.cfg.Slice)
+	var mu sync.Mutex
+	do := func(op Op) {
+		if ctx.Err() != nil {
+			return
+		}
+		if !e.ready(op.Path) {
+			mu.Lock()
+			res.Waiting++
+			mu.Unlock()
+			return
+		}
+		conflict, err := e.apply(ctx, op, deadline)
+		if isNet(err) {
+			if ctx.Err() == nil { // one bad file must not block the others forever
+				e.fail(op.Path, err)
+			}
+			cancel(fmt.Errorf("%s %s: %w", op.Kind, op.Path, err))
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case err == nil:
+			e.clearFailure(op.Path)
+			if conflict != "" {
+				res.Conflicts = append(res.Conflicts, conflict)
+			}
+			if op.Kind != Record && op.Kind != Forget {
+				res.Done++
+				e.cfg.Logf("%s: %s", op.Kind, op.Path)
+			}
+		case errors.Is(err, errChanged), errors.Is(err, errSlice):
+			res.Waiting++
+			if errors.Is(err, errSlice) {
+				res.Paused++
+			}
+		default:
+			res.Waiting++
+			e.fail(op.Path, err)
+		}
+	}
+
+	var transfers, last []Op
+	for _, op := range ops {
+		switch {
+		case op.Kind == Upload || op.Kind == Download || op.Kind == Merge:
+			transfers = append(transfers, op)
+		case isDelete(op.Kind):
+			last = append(last, op)
+		default:
+			do(op)
+		}
+	}
+	size := func(op Op) int64 {
+		if op.Kind == Upload {
+			return op.Local.Size
+		}
+		return op.Remote.Size
+	}
+	sort.SliceStable(transfers, func(i, j int) bool { return size(transfers[i]) < size(transfers[j]) })
+	queue := make(chan Op)
+	var wg sync.WaitGroup
+	for range e.cfg.Transfers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for op := range queue {
+				do(op)
+			}
+		}()
+	}
+	for _, op := range transfers {
+		queue <- op
+	}
+	close(queue)
+	wg.Wait()
+
+	// Deepest first, so local folders are empty when their turn comes.
+	sort.SliceStable(last, func(i, j int) bool {
+		return strings.Count(last[i].Path, "/") > strings.Count(last[j].Path, "/")
+	})
+	for _, op := range last {
+		do(op)
+	}
+	return context.Cause(ctx)
+}
+
+func (e *Engine) ready(p string) bool {
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	f := e.failures[p]
+	return f == nil || time.Now().After(f.next)
+}
+
+func (e *Engine) clearFailure(p string) {
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	delete(e.failures, p)
+}
+
+func (e *Engine) fail(p string, err error) {
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	f := e.failures[p]
+	if f == nil {
+		f = &failure{}
+		e.failures[p] = f
+	}
+	f.count++
+	f.msg = err.Error()
+	limit := time.Hour
+	if isNet(err) {
+		limit = 4 * time.Minute
+	}
+	f.next = time.Now().Add(min(e.cfg.Backoff<<min(f.count-1, 6), limit))
+	e.cfg.Logf("problem with %s (try %d): %v", p, f.count, err)
+}
+
+func (e *Engine) apply(ctx context.Context, op Op, deadline time.Time) (conflict string, err error) {
+	name, rpath := e.abs(op.Path), path.Join("/", op.Path)
+	switch op.Kind {
+	case Forget:
+		return "", e.st.forget(op.Path)
+	case Record:
+		if op.Local.Dir {
+			return "", e.st.put(op.Path, Base{Dir: true})
+		}
+		return "", e.st.put(op.Path, Base{Size: op.Local.Size, Hash: op.Local.Hash, LocalMTime: op.Local.MTime, RemoteTime: op.Remote.Time})
+	case SetAside:
+		return e.setAside(op.Path)
+	case MkdirLocal:
+		if err := os.MkdirAll(name, 0o755); err != nil {
+			return "", err
+		}
+		return "", e.st.put(op.Path, Base{Dir: true})
+	case MkdirRemote:
+		if _, err := e.cfg.API.Stat(ctx, rpath); errors.Is(err, fs.ErrNotExist) {
+			err = e.cfg.API.Mkdir(ctx, rpath)
+			if err != nil {
+				return "", err
+			}
+		} else if err != nil {
+			return "", err
+		}
+		return "", e.st.put(op.Path, Base{Dir: true})
+	case MoveRemote:
+		return "", e.moveRemote(ctx, op)
+	case Upload:
+		return "", e.upload(ctx, op, deadline)
+	case Download, Merge:
+		return e.download(ctx, op, deadline)
+	case DeleteLocal:
+		if !sameLocal(name, op.Local) {
+			return "", errChanged
+		}
+		if err := e.trash(op.Path); err != nil {
+			return "", err
+		}
+		return "", e.st.forget(op.Path)
+	case RemoveLocalDir:
+		return "", e.removeLocalDir(op.Path)
+	case DeleteRemote:
+		return "", e.deleteRemote(ctx, op)
+	}
+	return "", fmt.Errorf("unknown operation %d", op.Kind)
+}
+
+// sameRemote checks that the NAS still holds what the scan saw.
+func (e *Engine) sameRemote(ctx context.Context, rel string, want *Remote) error {
+	got, err := e.cfg.API.Stat(ctx, path.Join("/", rel))
+	if errors.Is(err, fs.ErrNotExist) {
+		if want == nil {
+			return nil
+		}
+		return errChanged
+	}
+	if err != nil {
+		return err
+	}
+	if want == nil || got.IsDir() != want.Dir || (!want.Dir && (got.Size != want.Size || got.Time != want.Time)) {
+		return errChanged
+	}
+	return nil
+}
+
+func (e *Engine) deleteRemote(ctx context.Context, op Op) error {
+	if !op.Remote.Dir {
+		if err := e.sameRemote(ctx, op.Path, op.Remote); err != nil {
+			return err
+		}
+	} else {
+		got, err := e.cfg.API.Stat(ctx, path.Join("/", op.Path))
+		if err != nil {
+			return err
+		}
+		if !got.IsDir() || got.Files != op.WantFiles || got.Dirs != op.WantDirs {
+			return errChanged // something new is in there
+		}
+	}
+	if err := e.cfg.API.Recycle(ctx, path.Join("/", op.Path)); err != nil {
+		return err
+	}
+	return e.st.forget(op.Path)
+}
+
+func (e *Engine) moveRemote(ctx context.Context, op Op) error {
+	if !sameLocal(e.abs(op.Path), op.Local) || !sameLocal(e.abs(op.From), nil) {
+		return errChanged
+	}
+	if err := e.sameRemote(ctx, op.From, op.Remote); err != nil {
+		return err
+	}
+	if err := e.sameRemote(ctx, op.Path, nil); err != nil {
+		return err
+	}
+	if err := e.cfg.API.Move(ctx, path.Join("/", op.From), path.Join("/", op.Path)); err != nil {
+		var ae *oneapi.Error
+		if errors.As(err, &ae) && !oneapi.IsAuth(err) {
+			// For example, a name clash in the old folder. Upload it instead.
+			return e.upload(ctx, Op{Kind: Upload, Path: op.Path, Local: op.Local}, time.Now().Add(e.cfg.Slice))
+		}
+		return err
+	}
+	if err := e.record(ctx, op); err != nil {
+		return err
+	}
+	return e.st.forget(op.From)
+}
+
+// record stores a finished transfer as the new common state.
+func (e *Engine) record(ctx context.Context, op Op) error {
+	var got oneapi.Entry
+	var err error
+	for try := range 5 {
+		got, err = e.cfg.API.Stat(ctx, path.Join("/", op.Path))
+		if err == nil && got.Size == op.Local.Size {
+			return e.st.put(op.Path, Base{Size: op.Local.Size, Hash: op.Local.Hash, LocalMTime: op.Local.MTime, RemoteTime: got.Time})
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(try) * 500 * time.Millisecond):
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: NAS has %d bytes instead of %d", errChanged, got.Size, op.Local.Size)
+}
+
+func (e *Engine) chunkSize() int64 {
+	e.chunkMu.Lock()
+	defer e.chunkMu.Unlock()
+	return e.chunk
+}
+
+func (e *Engine) adapt(sent int64, took time.Duration) {
+	e.chunkMu.Lock()
+	defer e.chunkMu.Unlock()
+	if sent < e.chunk {
+		return // a short last chunk says little
+	}
+	next := int64(float64(sent) * float64(e.cfg.ChunkTarget) / float64(max(took, time.Millisecond)))
+	e.chunk = min(max(next, e.chunk/2, e.cfg.MinChunk), e.chunk*2, maxChunk)
+}
+
+func (e *Engine) upload(ctx context.Context, op Op, deadline time.Time) error {
+	name := e.abs(op.Path)
+	if !sameLocal(name, op.Local) {
+		return errChanged
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	replace := op.Remote != nil
+	up, err := e.st.getUpload(op.Path)
+	if err != nil {
+		return err
+	}
+	if up.hash != op.Local.Hash || up.replace != replace || up.offset >= op.Local.Size {
+		up = upload{hash: op.Local.Hash, replace: replace}
+	}
+	if up.offset > 0 {
+		e.cfg.Logf("resuming upload of %s at %d of %d bytes", op.Path, up.offset, op.Local.Size)
+	}
+	size := op.Local.Size
+	for {
+		buf := make([]byte, min(e.chunkSize(), size-up.offset))
+		if _, err := io.ReadFull(io.NewSectionReader(f, up.offset, int64(len(buf))), buf); err != nil {
+			return errChanged
+		}
+		if !sameLocal(name, op.Local) {
+			return errChanged
+		}
+		final := up.offset+int64(len(buf)) == size
+		if final { // the file goes live with this chunk
+			if err := e.sameRemote(ctx, op.Path, op.Remote); err != nil {
+				return err
+			}
+		}
+		start := time.Now()
+		cctx, cancel := context.WithTimeout(ctx, e.cfg.ChunkTimeout)
+		id, err := e.cfg.API.UploadChunk(cctx, oneapi.Chunk{Dir: path.Dir("/" + op.Path), Name: path.Base(op.Path),
+			ID: up.id, Offset: up.offset, Total: size, Replace: replace, Data: buf})
+		cancel()
+		if errors.Is(err, oneapi.ErrUploadGone) {
+			if derr := e.st.dropUpload(op.Path); derr != nil {
+				return derr
+			}
+			return errChanged // starts over next time, after looking at the NAS again
+		}
+		if err != nil {
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				e.adapt(max(int64(len(buf)), e.chunkSize()), 2*e.cfg.ChunkTarget)
+			}
+			return err
+		}
+		if final {
+			break
+		}
+		e.adapt(int64(len(buf)), time.Since(start))
+		up.id = id
+		up.offset += int64(len(buf))
+		if err := e.st.putUpload(op.Path, up); err != nil {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errSlice
+		}
+	}
+	if err := e.record(ctx, op); err != nil {
+		return err
+	}
+	return e.st.dropUpload(op.Path)
+}
+
+func conflictName(rel string, now time.Time) string {
+	ext := path.Ext(rel)
+	if ext == path.Base(rel) {
+		ext = "" // dotfile
+	}
+	return strings.TrimSuffix(rel, ext) + " (conflict " + now.Format("2006-01-02 150405") + ")" + ext
+}
+
+// setAside renames a local item to a free conflict name.
+func (e *Engine) setAside(rel string) (string, error) {
+	now := time.Now()
+	for range 100 {
+		c := conflictName(rel, now)
+		if _, err := os.Lstat(e.abs(c)); errors.Is(err, fs.ErrNotExist) {
+			return c, os.Rename(e.abs(rel), e.abs(c))
+		}
+		now = now.Add(time.Second)
+	}
+	return "", fmt.Errorf("%w: no free conflict name for %s", errLocal, rel)
+}
+
+type idleReader struct {
+	r     io.Reader
+	timer *time.Timer
+	idle  time.Duration
+}
+
+func (i *idleReader) Read(p []byte) (int, error) {
+	n, err := i.r.Read(p)
+	i.timer.Reset(i.idle)
+	return n, err
+}
+
+// fetch brings the NAS version into a temporary file, resuming if possible.
+func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp string, err error) {
+	if err := os.MkdirAll(e.abs(tmpDir), 0o700); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(op.Path))
+	tmp = filepath.Join(e.abs(tmpDir), hex.EncodeToString(sum[:16]))
+	size, rtime, err := e.st.getDownload(op.Path)
+	if err != nil {
+		return "", err
+	}
+	flags := os.O_CREATE | os.O_WRONLY
+	if size != op.Remote.Size || rtime != op.Remote.Time {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(tmp, flags, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if err := e.st.putDownload(op.Path, op.Remote.Size, op.Remote.Time); err != nil {
+		return "", err
+	}
+	off, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return "", err
+	}
+	if off > op.Remote.Size {
+		if err := f.Truncate(0); err != nil {
+			return "", err
+		}
+		if off, err = f.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
+	}
+	if off < op.Remote.Size {
+		var vfs syscall.Statfs_t
+		if err := syscall.Statfs(e.cfg.Root, &vfs); err != nil {
+			return "", fmt.Errorf("%w: %v", errLocal, err)
+		}
+		if free := int64(vfs.Bavail) * int64(vfs.Bsize); free-(op.Remote.Size-off) < e.cfg.MinFree {
+			return "", fmt.Errorf("%w: not enough free disk space", errLocal)
+		}
+		if off > 0 {
+			e.cfg.Logf("resuming download of %s at %d of %d bytes", op.Path, off, op.Remote.Size)
+		}
+		dctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		timer := time.AfterFunc(e.cfg.IdleTimeout, func() { cancel(errors.New("download stalled")) })
+		defer timer.Stop()
+		rc, err := e.cfg.API.Open(dctx, path.Join("/", op.Path), off)
+		if err != nil {
+			if cause := context.Cause(dctx); cause != nil {
+				return "", cause
+			}
+			return "", err
+		}
+		defer rc.Close()
+		src := &idleReader{rc, timer, e.cfg.IdleTimeout}
+		for off < op.Remote.Size {
+			n, err := io.CopyN(f, src, min(op.Remote.Size-off, 1<<20))
+			off += n
+			if off == op.Remote.Size {
+				break
+			}
+			if err == io.EOF {
+				return "", io.ErrUnexpectedEOF // reconnect and resume
+			}
+			if err != nil {
+				if cause := context.Cause(dctx); cause != nil {
+					return "", cause
+				}
+				return "", err
+			}
+			if time.Now().After(deadline) {
+				return "", errSlice
+			}
+		}
+	}
+	return tmp, f.Sync()
+}
+
+func (e *Engine) download(ctx context.Context, op Op, deadline time.Time) (conflict string, err error) {
+	name := e.abs(op.Path)
+	if !sameLocal(name, op.Local) {
+		return "", errChanged
+	}
+	tmp, err := e.fetch(ctx, op, deadline)
+	if err != nil {
+		return "", err
+	}
+	discard := func() { _ = os.Remove(tmp); _ = e.st.dropDownload(op.Path) }
+	// If it changed on the NAS meanwhile, the pieces may not belong together.
+	if err := e.sameRemote(ctx, op.Path, op.Remote); err != nil {
+		if errors.Is(err, errChanged) {
+			discard()
+		}
+		return "", err
+	}
+	hash, err := hashFile(ctx, tmp)
+	if err != nil {
+		return "", err
+	}
+	if !sameLocal(name, op.Local) {
+		return "", errChanged
+	}
+	if op.Kind == Merge && hash == op.Local.Hash {
+		discard()
+		return "", e.st.put(op.Path, Base{Size: op.Local.Size, Hash: hash, LocalMTime: op.Local.MTime, RemoteTime: op.Remote.Time})
+	}
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		return "", err
+	}
+	mt := time.Unix(op.Remote.Time, 0)
+	if err := os.Chtimes(tmp, mt, mt); err != nil {
+		return "", err
+	}
+	switch {
+	case op.Local == nil:
+	case op.Kind == Merge:
+		if conflict, err = e.setAside(op.Path); err != nil {
+			return "", err
+		}
+		e.cfg.Logf("conflict: %s changed on both sides; the local version is now %s", op.Path, conflict)
+	default: // keep the replaced version for a while
+		if err := e.trash(op.Path); err != nil {
+			return "", err
+		}
+	}
+	// Link fails if the name was taken in the meantime, where rename would overwrite.
+	if err := os.Link(tmp, name); err != nil {
+		return conflict, err
+	}
+	fi, err := os.Lstat(name)
+	if err != nil {
+		return conflict, err
+	}
+	if err := e.st.put(op.Path, Base{Size: op.Remote.Size, Hash: hash, LocalMTime: fi.ModTime().UnixNano(), RemoteTime: op.Remote.Time}); err != nil {
+		return conflict, err
+	}
+	discard()
+	return conflict, nil
+}
+
+const trashStamp = "2006-01-02"
+
+func (e *Engine) trash(rel string) error {
+	day := filepath.Join(e.abs(trashDir), time.Now().Format(trashStamp))
+	for i := 0; ; i++ {
+		dir := day
+		if i > 0 { // the plain place is taken, possibly by a file where we need a folder
+			dir = filepath.Join(day, fmt.Sprintf("again-%d", i))
+		}
+		dst := filepath.Join(dir, filepath.FromSlash(rel))
+		err := os.MkdirAll(filepath.Dir(dst), 0o755)
+		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) {
+			return os.Rename(e.abs(rel), dst)
+		}
+	}
+}
+
+func (e *Engine) purgeTrash() {
+	days, _ := os.ReadDir(e.abs(trashDir))
+	for _, d := range days {
+		t, err := time.ParseInLocation(trashStamp, d.Name(), time.Local)
+		if err == nil && time.Since(t) > e.cfg.TrashKeep+24*time.Hour {
+			_ = os.RemoveAll(filepath.Join(e.abs(trashDir), d.Name()))
+		}
+	}
+}
+
+func (e *Engine) removeLocalDir(rel string) error {
+	es, err := os.ReadDir(e.abs(rel))
+	if err != nil {
+		return err
+	}
+	for _, d := range es {
+		if !ignored(path.Join(rel, d.Name())) {
+			return errChanged // something new is in there
+		}
+	}
+	for _, d := range es {
+		if err := e.trash(path.Join(rel, d.Name())); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(e.abs(rel)); err != nil {
+		return err
+	}
+	return e.st.forget(rel)
+}

@@ -147,6 +147,7 @@ type Session struct {
 	DeviceUUID   string    `json:"device_uuid,omitempty"`
 	MemeAccount  string    `json:"meme_account"`
 	MemePassword string    `json:"meme_password"`
+	MemeHashed   bool      `json:"meme_password_hashed,omitempty"` // MemePassword is an MD5 hex digest
 	AccessToken  string    `json:"access_token,omitempty"`
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	ExpiresIn    int64     `json:"expires_in,omitempty"`
