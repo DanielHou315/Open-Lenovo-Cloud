@@ -1,0 +1,25 @@
+# Reference setup for olc-sync. Usage: docs/sync.md
+services:
+  olc-sync:
+    build: .
+    image: open-lenovo-cloud:local
+    container_name: olc-sync
+    restart: unless-stopped
+    user: "${OLC_UID:-1000}:${OLC_GID:-1000}" # owner of the synced files
+    environment:
+      TZ: ${TZ:-UTC}
+      OLC_INTERVAL: ${OLC_INTERVAL:-5m}
+    volumes:
+      # Credentials, device identity and sync database. Keep and back up this folder.
+      - type: bind
+        source: ${XDG_DATA_HOME:-${HOME}/.local/share}/open-lenovo-cloud
+        target: /data
+        bind: { create_host_path: false }
+      # The synced folder. Share this one from the host.
+      - type: bind
+        source: ${OLC_SYNC_DIR:?set OLC_SYNC_DIR to the folder to sync}
+        target: /sync
+        bind: { create_host_path: false }
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
