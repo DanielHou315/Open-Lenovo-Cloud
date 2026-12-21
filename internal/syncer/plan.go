@@ -40,7 +40,7 @@ const (
 	Upload                     //
 	Download                   //
 	Merge                      // changed on both sides: same contents, or a conflict
-	DeleteLocal                // to the local trash
+	DeleteLocal                // for good: the NAS has it in its recycle bin
 	DeleteRemote               // to the NAS recycle bin
 	RemoveLocalDir             //
 )

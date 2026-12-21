@@ -678,7 +678,7 @@ func (e *Engine) apply(ctx context.Context, op Op, deadline time.Time) (conflict
 		if !sameLocal(name, op.Local) {
 			return "", errChanged
 		}
-		if err := e.trash(op.Path); err != nil {
+		if err := os.Remove(name); err != nil {
 			return "", err
 		}
 		return "", e.st.forget(op.Path)
@@ -1044,6 +1044,8 @@ func (e *Engine) download(ctx context.Context, op Op, deadline time.Time) (confl
 	return conflict, nil
 }
 
+// The trash takes what the NAS has no copy of: versions replaced by a newer one from
+// there, and unsynced files in a folder that goes.
 const trashStamp = "2006-01-02"
 
 func (e *Engine) trash(rel string) error {

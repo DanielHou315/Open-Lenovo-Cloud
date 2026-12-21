@@ -218,7 +218,7 @@ func TestBothDirections(t *testing.T) {
 	}
 }
 
-func TestDeletesGoToTrash(t *testing.T) {
+func TestDeletes(t *testing.T) {
 	r := newRig(t)
 	for i := range 12 {
 		r.write(fmt.Sprintf("keep/%d", i), fmt.Sprint("k", i))
@@ -239,7 +239,7 @@ func TestDeletesGoToTrash(t *testing.T) {
 	if !reflect.DeepEqual(r.nas.recycled, []string{"one", "three", "two"}) || r.nas.calls["managedelete"] != 1 {
 		t.Fatalf("NAS recycle bin: %q after %d calls", r.nas.recycled, r.nas.calls["managedelete"])
 	}
-	if got := r.trashed(); !reflect.DeepEqual(got, []string{"three"}) {
+	if got := r.trashed(); len(got) != 0 { // the recycle bin on the NAS has it
 		t.Fatalf("local trash: %q", got)
 	}
 }
@@ -411,15 +411,15 @@ func TestMistypedSpaceIsNotCreated(t *testing.T) {
 
 func TestTrashTakesFileAndFolderOfSameName(t *testing.T) {
 	r := newRig(t)
-	for _, f := range []string{"d/e", "1", "2", "3"} {
-		r.write(f, "v1 "+f)
-	}
+	r.write("d/e", "file")
 	r.settle()
-	r.rremove("d")
+	r.rwrite("d/e", "file, new version")
 	r.settle()
-	r.write("d/e/c", "v2")
+	r.rremove("d/e")
 	r.settle()
-	r.rremove("d")
+	r.write("d/e/c", "in a folder")
+	r.settle()
+	r.rwrite("d/e/c", "in a folder, new version")
 	r.settle()
 	if got := r.trashed(); len(got) != 2 {
 		t.Fatalf("trash: %q", got)
@@ -886,7 +886,7 @@ func TestRandomised(t *testing.T) {
 							r.rwrite(name, data)
 							live[data] = true
 						}
-					case 4: // delete on one side; trash and recycle bin still count as kept
+					case 4: // delete on one side; the recycle bin still counts as kept
 						if rng.Intn(2) == 0 {
 							_ = filepath.WalkDir(abs, func(p string, d fs.DirEntry, err error) error {
 								if err == nil && !d.IsDir() {

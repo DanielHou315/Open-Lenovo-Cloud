@@ -228,7 +228,7 @@ func approve(data, id string) error {
 		if err := syncer.Approve(dbFile(data, sp.Name), id); err != nil {
 			return err
 		}
-		fmt.Printf("Approved %d deletions. They go to the recycle bin or .olc-trash, on the next run.\n", len(sp.Result.Deletions))
+		fmt.Printf("Approved %d deletions. The next run carries them out.\n", len(sp.Result.Deletions))
 		return nil
 	}
 	return fmt.Errorf("no deletion with ID %q is waiting", id)

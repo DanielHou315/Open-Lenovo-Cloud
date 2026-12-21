@@ -77,9 +77,11 @@ Each becomes the subfolder `name`, with its own database, marker and deletion ch
 
 - Local changes start syncing within seconds. Changes on the NAS are found by listing it every
   `OLC_INTERVAL` (default 5 minutes), because the NAS offers no usable change feed.
-- **Deleted and replaced files are kept.** Deletions here go to the NAS recycle bin. Files deleted or
-  replaced here by a change on the NAS go to `.olc-trash` in the space's folder, for 30 days. A version on the
-  NAS that is replaced by an edit made here is not kept.
+- **Deleting here** moves the NAS copy to its recycle bin.
+- **Deleting on the NAS** deletes the local file for good. Restore it from the recycle bin on the NAS.
+- **Replaced versions:** when an edit on the NAS replaces a local file, the old version goes to
+  `.olc-trash` in the space's folder for 30 days. When an edit here replaces a file on the NAS, the old
+  version there is not kept.
 - **Edited on both sides:** the NAS version keeps the name, the local one becomes
   `name (conflict <time>).ext`, and both are synced. An edit beats a deletion.
 - **Large deletions wait.** A run holds its deletions back until `olc-sync approve <id>` if they are all
