@@ -8,8 +8,9 @@ unmaintained. This repo documents its protocol and builds a replacement that kee
 on this Mac, and adds what the original never had (Finder integration, sync, cloud-independent
 access).
 
-**Status:** research. The protocol is mapped from the original binary; nothing is verified against a
-live device yet. Start with [docs/feasibility.md](docs/feasibility.md).
+**Status:** working prototype. `olc-sync` keeps a local folder in sync with the NAS from a Docker
+container, tested against a live device: see [docs/sync.md](docs/sync.md). Background is in
+[docs/feasibility.md](docs/feasibility.md).
 
 ## What is known
 
@@ -27,6 +28,8 @@ The iPad app 联想家庭存储 (App Store id 1631105482) runs natively on M-ser
 
 | Path | Contents |
 | --- | --- |
+| `cmd/olc-sync/`, `internal/` | Two-way sync client and the VPN and API code under it |
+| `cmd/olc-vpn/` | VPN diagnostics: login, probe, TCP forwarding, TUN |
 | `docs/` | Feasibility, protocol reference |
 | `scripts/re/` | Reverse-engineering helpers for the original client |
 
