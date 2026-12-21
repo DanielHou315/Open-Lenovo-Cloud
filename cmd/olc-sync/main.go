@@ -13,6 +13,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,7 +34,8 @@ const usage = `usage: olc-sync <command>
   approve <id>     allow a large deletion that is being held back
 
 Environment: OLC_DATA_DIR (credentials and database), OLC_SYNC_DIR (the folder),
-OLC_INTERVAL (how often to look for changes on the NAS, default 5m).
+OLC_INTERVAL (how often to look for changes on the NAS, default 5m),
+OLC_SPACES (shared spaces to sync too, as folder=NAS path: "public=public").
 `
 
 func env(k, def string) string {
@@ -101,14 +104,26 @@ func login(ctx context.Context, data string) error {
 	return nil
 }
 
-func dbFile(data string) string { return filepath.Join(data, "sync.db") }
-
 type status struct {
+	State   string        `json:"state"`
+	Detail  string        `json:"detail,omitempty"`
+	Updated time.Time     `json:"updated"`
+	Spaces  []spaceStatus `json:"spaces"`
+}
+
+type spaceStatus struct {
+	Name     string        `json:"name"` // empty for the personal space
 	State    string        `json:"state"`
 	Detail   string        `json:"detail,omitempty"`
 	LastSync time.Time     `json:"last_sync"` // last complete comparison of both sides
-	Updated  time.Time     `json:"updated"`
 	Result   syncer.Result `json:"result"`
+}
+
+func (s spaceStatus) title() string {
+	if s.Name == "" {
+		return "personal space"
+	}
+	return s.Name
 }
 
 func readStatus(data string) (status, error) {
@@ -125,43 +140,55 @@ func showStatus(data string, check bool) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println("state:    ", s.State)
+	fmt.Println("connection:", s.State)
 	if s.Detail != "" {
-		fmt.Println("detail:   ", s.Detail)
+		fmt.Println("detail:    ", s.Detail)
+	}
+	bad := s.State == "stopped" || s.State == "sign-in needed"
+	// A long transfer keeps a run busy, so allow for that.
+	old := time.Since(s.Updated) > 45*time.Minute
+	for _, sp := range s.Spaces {
+		showSpace(sp)
+		bad = bad || sp.State == "stopped" || sp.Result.DeleteID != ""
+		old = old || time.Since(sp.LastSync) > 2*time.Hour
+	}
+	switch {
+	case check && bad:
+		return errors.New("needs attention")
+	case check && old:
+		return errors.New("no recent sync")
+	}
+	return nil
+}
+
+func showSpace(s spaceStatus) {
+	fmt.Printf("\n%s: %s\n", s.title(), s.State)
+	if s.Detail != "" {
+		fmt.Println("  detail:   ", s.Detail)
 	}
 	if !s.LastSync.IsZero() {
-		fmt.Printf("last sync: %s (%s ago)\n", s.LastSync.Local().Format(time.DateTime), time.Since(s.LastSync).Round(time.Second))
+		fmt.Printf("  last sync: %s (%s ago)\n", s.LastSync.Local().Format(time.DateTime), time.Since(s.LastSync).Round(time.Second))
 	}
-	fmt.Printf("files:     %d in sync, %d changes waiting\n", s.Result.Tracked, s.Result.Waiting)
+	fmt.Printf("  files:     %d in sync, %d changes waiting\n", s.Result.Tracked, s.Result.Waiting)
 	names := make([]string, 0, len(s.Result.Failed))
 	for p := range s.Result.Failed {
 		names = append(names, p)
 	}
 	sort.Strings(names)
 	for _, p := range names {
-		fmt.Printf("problem:   %s: %s\n", p, s.Result.Failed[p])
+		fmt.Printf("  problem:   %s: %s\n", p, s.Result.Failed[p])
 	}
 	if s.Result.DeleteID != "" {
-		fmt.Printf("\n%d deletions are held back because they affect most of your files:\n", len(s.Result.Deletions))
+		fmt.Printf("  %d deletions are held back because they affect most of the files:\n", len(s.Result.Deletions))
 		for i, p := range s.Result.Deletions {
 			if i == 20 {
-				fmt.Printf("  ... and %d more\n", len(s.Result.Deletions)-i)
+				fmt.Printf("    ... and %d more\n", len(s.Result.Deletions)-i)
 				break
 			}
-			fmt.Println(" ", p)
+			fmt.Println("   ", p)
 		}
-		fmt.Println("If you meant to delete them:  olc-sync approve", s.Result.DeleteID)
+		fmt.Println("  If you meant to delete them:  olc-sync approve", s.Result.DeleteID)
 	}
-	if check {
-		if s.State == "stopped" || s.State == "sign-in needed" || s.Result.DeleteID != "" {
-			return errors.New("needs attention")
-		}
-		// A long transfer keeps a run busy, so allow for that.
-		if time.Since(s.Updated) > 45*time.Minute || time.Since(s.LastSync) > 2*time.Hour {
-			return errors.New("no recent sync")
-		}
-	}
-	return nil
 }
 
 func approve(data, id string) error {
@@ -169,30 +196,57 @@ func approve(data, id string) error {
 	if err != nil {
 		return err
 	}
-	if id != s.Result.DeleteID {
-		return fmt.Errorf("no deletion with ID %q is waiting", id)
+	for _, sp := range s.Spaces {
+		if id == "" || id != sp.Result.DeleteID {
+			continue
+		}
+		if err := syncer.Approve((&space{Name: sp.Name}).dbFile(data), id); err != nil {
+			return err
+		}
+		fmt.Printf("Approved %d deletions. They go to the recycle bin or .olc-trash, on the next run.\n", len(sp.Result.Deletions))
+		return nil
 	}
-	if err := syncer.Approve(dbFile(data), id); err != nil {
-		return err
-	}
-	fmt.Printf("Approved %d deletions. They go to the recycle bin or %s, on the next run.\n", len(s.Result.Deletions), ".olc-trash")
-	return nil
+	return fmt.Errorf("no deletion with ID %q is waiting", id)
 }
 
 type daemon struct {
 	data   string
 	every  time.Duration
-	engine *syncer.Engine
+	spaces []*space
 	tok    *tokens
-	wake   <-chan struct{}
-	st     status
+
+	mu sync.Mutex
+	st status // st.Spaces matches spaces
 }
 
+// report publishes the state of the connection.
 func (d *daemon) report(state, detail string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if state != d.st.State || detail != d.st.Detail {
 		log.Printf("%s %s", state, detail)
 	}
-	d.st.State, d.st.Detail, d.st.Updated = state, detail, time.Now()
+	d.st.State, d.st.Detail = state, detail
+	d.save()
+}
+
+// space publishes the state of one space.
+func (d *daemon) space(i int, state, detail string, change func(*spaceStatus)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := &d.st.Spaces[i]
+	if state != s.State || detail != s.Detail {
+		log.Printf("%s: %s %s", s.title(), state, detail)
+	}
+	s.State, s.Detail = state, detail
+	if change != nil {
+		change(s)
+	}
+	d.save()
+}
+
+func (d *daemon) save() {
+	d.st.Updated = time.Now()
 	b, _ := json.MarshalIndent(d.st, "", "  ")
 	tmp := filepath.Join(d.data, "status.json.tmp")
 	if err := os.WriteFile(tmp, b, 0o600); err == nil {
@@ -212,6 +266,10 @@ func run(ctx context.Context, data string) error {
 	if err != nil || every < 10*time.Second {
 		return errors.New("OLC_INTERVAL must be a duration of at least 10s, like 5m")
 	}
+	spaces, err := parseSpaces(env("OLC_SPACES", ""))
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		return err
 	}
@@ -223,17 +281,37 @@ func run(ctx context.Context, data string) error {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return errors.New("another olc-sync is already running with this data folder")
 	}
-	engine, err := syncer.New(syncer.Config{Root: root, DBFile: dbFile(data), Logf: log.Printf})
-	if err != nil {
-		return err
+	d := &daemon{data: data, every: every, spaces: spaces, tok: &tokens{file: sessionFile(data), lc: lenovo.NewClient()}}
+	old, _ := readStatus(data)
+	var names []string
+	for _, s := range spaces[1:] {
+		names = append(names, s.Name)
 	}
-	defer engine.Close()
-	d := &daemon{data: data, every: every, engine: engine, tok: &tokens{file: sessionFile(data), lc: lenovo.NewClient()}}
-	if d.wake, err = syncer.Watch(ctx, root, 5*time.Second, log.Printf); err != nil {
-		log.Printf("no file watcher, relying on periodic scans: %v", err)
-	}
-	if old, err := readStatus(data); err == nil {
-		d.st.LastSync, d.st.Result = old.LastSync, old.Result
+	for _, s := range spaces {
+		if err := s.prepare(data, root); err != nil {
+			return err
+		}
+		cfg := syncer.Config{Root: filepath.Join(root, s.Name), Remote: s.Remote, DBFile: s.dbFile(data)}
+		st := spaceStatus{Name: s.Name}
+		cfg.Logf = func(f string, a ...any) { log.Printf("%s: %s", st.title(), fmt.Sprintf(f, a...)) }
+		if s.Name == "" {
+			cfg.Skip = names
+		} else {
+			cfg.Transfers = 2 // leave room for the personal space
+		}
+		if s.engine, err = syncer.New(cfg); err != nil {
+			return err
+		}
+		defer s.engine.Close()
+		if s.wake, err = syncer.Watch(ctx, cfg.Root, 5*time.Second, cfg.Logf, cfg.Skip...); err != nil {
+			cfg.Logf("no file watcher, relying on periodic scans: %v", err)
+		}
+		for _, o := range old.Spaces {
+			if o.Name == s.Name {
+				st = o
+			}
+		}
+		d.st.Spaces = append(d.st.Spaces, st)
 	}
 
 	wait := 5 * time.Second
@@ -356,43 +434,66 @@ func (d *daemon) connected(ctx context.Context) (synced bool, err error) {
 			return stack.DialTCP(ctx, nas.VIP, 80)
 		}}
 	defer tr.CloseIdleConnections()
-	d.engine.SetAPI(&oneapi.Client{Base: "http://" + nas.VIP.String(), HTTP: &http.Client{Transport: tr}, Token: d.tok.get})
-	log.Printf("connected to %q", nas.Name)
+	api := &oneapi.Client{Base: "http://" + nas.VIP.String(), HTTP: &http.Client{Transport: tr}, Token: d.tok.get}
+	d.report("connected", nas.Name)
 
+	// The spaces share the connection, so when one finds it broken, all stop.
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var wg sync.WaitGroup
+	var any atomic.Bool
+	for i, s := range d.spaces {
+		s.engine.SetAPI(api)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stop(d.syncSpace(ctx, i, &any))
+		}()
+	}
+	wg.Wait()
+	return any.Load(), context.Cause(ctx)
+}
+
+// syncSpace keeps one space in sync until the connection fails.
+func (d *daemon) syncSpace(ctx context.Context, i int, synced *atomic.Bool) error {
+	s := d.spaces[i]
 	for {
-		d.report("syncing", "")
-		res, err := d.engine.Cycle(ctx)
+		d.space(i, "syncing", "", nil)
+		start := time.Now()
+		res, err := s.engine.Cycle(ctx)
 		if ctx.Err() != nil {
-			return synced, ctx.Err()
+			return ctx.Err()
 		}
 		next := d.every
 		switch {
 		case errors.Is(err, syncer.ErrMarker):
-			d.report("stopped", err.Error()+". Nothing was changed; see docs/sync.md")
-		case err != nil:
-			if oneapi.IsAuth(err) {
-				err = fmt.Errorf("%w (%v)", errLogin, err)
-			}
-			return synced, err
+			d.space(i, "stopped", err.Error()+". Nothing was changed; see docs/sync.md", nil)
+		case oneapi.IsAuth(err):
+			return fmt.Errorf("%w (%v)", errLogin, err)
+		case syncer.IsNet(err):
+			return err
+		case err != nil: // about this space only
+			d.space(i, "problem", err.Error(), nil)
 		default:
-			synced = true
-			d.st.LastSync, d.st.Result = time.Now(), res
+			synced.Store(true)
+			state, detail := "up to date", ""
 			switch {
 			case res.DeleteID != "":
-				d.report("waiting for approval", fmt.Sprintf("%d deletions held back; see `olc-sync status`", len(res.Deletions)))
+				state, detail = "waiting for approval", fmt.Sprintf("%d deletions held back; see `olc-sync status`", len(res.Deletions))
 				next = min(next, time.Minute)
 			case res.Waiting > 0:
-				d.report("syncing", fmt.Sprintf("%d changes waiting", res.Waiting))
+				state, detail = "syncing", fmt.Sprintf("%d changes waiting", res.Waiting)
 				next = min(next, time.Minute)
-			default:
-				d.report("up to date", "")
+			case res.Done == 0: // listing a large space takes minutes; do not do it all day
+				next = max(next, 4*time.Since(start))
 			}
+			d.space(i, state, detail, func(st *spaceStatus) { st.LastSync, st.Result = time.Now(), res })
 			if res.Paused > 0 {
 				next = time.Second
 			}
 		}
-		if !sleep(ctx, next, d.wake) {
-			return synced, ctx.Err()
+		if !sleep(ctx, next, s.wake) {
+			return ctx.Err()
 		}
 		d.tok.keepFresh(ctx)
 	}

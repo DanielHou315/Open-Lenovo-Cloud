@@ -6,6 +6,8 @@
 //     v1 endpoint can resume.
 //   - Uploads without "overwrite" and moves pick a new name (a_1.txt) on collision.
 //   - Moves are asynchronous.
+//   - "public" is a folder outside the personal space "/", as are "group/<id>".
+//     Its attributes exist only under "public/", with the slash.
 //   - Checksums sent with an upload are ignored.
 package oneapi
 
@@ -22,6 +24,7 @@ import (
 	"net/url"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -184,6 +187,9 @@ func (c *Client) file(ctx context.Context, method string, params map[string]any,
 
 // Stat describes one path. It is the only reliable existence check.
 func (c *Client) Stat(ctx context.Context, p string) (Entry, error) {
+	if !strings.Contains(p, "/") {
+		p += "/"
+	}
 	var e Entry
 	err := c.file(ctx, "manage", map[string]any{"cmd": "attributes", "path": p}, &e)
 	return e, err

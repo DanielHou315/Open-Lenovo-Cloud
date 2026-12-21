@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,6 +44,9 @@ var (
 // Config sets up an Engine. Zero values get defaults.
 type Config struct {
 	Root   string // local folder
+	Remote string // folder on the NAS, default "/" (the personal space); shared ones look like "public"
+	// Skip lists names directly in Root that belong to another Engine.
+	Skip   []string
 	DBFile string
 	API    *oneapi.Client
 	Logf   func(string, ...any)
@@ -72,6 +76,9 @@ func (c *Config) defaults() {
 	def(&c.IdleTimeout, time.Minute)
 	def(&c.Backoff, time.Minute)
 	def(&c.TrashKeep, 30*24*time.Hour)
+	if c.Remote == "" {
+		c.Remote = "/"
+	}
 	if c.MinFree == 0 {
 		c.MinFree = 1 << 30
 	}
@@ -94,6 +101,7 @@ type Engine struct {
 	chunk    int64
 	failMu   sync.Mutex
 	failures map[string]*failure
+	clash    map[string]string // found by scanRemote
 }
 
 type failure struct {
@@ -140,7 +148,10 @@ func Approve(dbFile, id string) error {
 
 func (e *Engine) abs(rel string) string { return filepath.Join(e.cfg.Root, filepath.FromSlash(rel)) }
 
-func isNet(err error) bool {
+func (e *Engine) rpath(rel string) string { return path.Join(e.cfg.Remote, rel) }
+
+// IsNet reports whether err means the connection failed, rather than one file or folder.
+func IsNet(err error) bool {
 	var ae *oneapi.Error
 	var pe *fs.PathError
 	var le *os.LinkError
@@ -173,6 +184,7 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("scan local folder: %w", err)
 	}
+	e.clash = map[string]string{}
 	remote, err := e.scanRemote(ctx)
 	if err != nil {
 		return res, fmt.Errorf("scan NAS: %w", err)
@@ -206,7 +218,7 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 		return res, err
 	}
 	e.purgeTrash()
-	res.Failed = map[string]string{}
+	res.Failed = e.clash
 	e.failMu.Lock()
 	for p, f := range e.failures {
 		res.Failed[p] = f.msg
@@ -242,7 +254,7 @@ func (e *Engine) checkMarkers(ctx context.Context) error {
 	here, there := strings.TrimSpace(string(lb)), ""
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.IdleTimeout) // Open has no limit of its own
 	defer cancel()
-	if rc, err := e.cfg.API.Open(ctx, "/"+markerName, 0); err == nil {
+	if rc, err := e.cfg.API.Open(ctx, e.rpath(markerName), 0); err == nil {
 		b, rerr := io.ReadAll(io.LimitReader(rc, 256))
 		rc.Close()
 		if rerr != nil {
@@ -273,8 +285,16 @@ func (e *Engine) checkMarkers(ctx context.Context) error {
 		return fmt.Errorf("%w: %s was synced with another NAS", ErrMarker, e.cfg.Root)
 	}
 	if there == "" {
+		// An upload would create a missing folder, hiding a typing error.
+		if e.cfg.Remote != "/" {
+			if _, err := e.cfg.API.Stat(ctx, e.cfg.Remote); errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("%w: there is no folder %s on the NAS", ErrMarker, e.cfg.Remote)
+			} else if err != nil {
+				return err
+			}
+		}
 		data := []byte(id + "\n")
-		if _, err := e.cfg.API.UploadChunk(ctx, oneapi.Chunk{Dir: "/", Name: markerName, Total: int64(len(data)), Data: data}); err != nil {
+		if _, err := e.cfg.API.UploadChunk(ctx, oneapi.Chunk{Dir: e.rpath(""), Name: markerName, Total: int64(len(data)), Data: data}); err != nil {
 			return err
 		}
 	}
@@ -324,13 +344,18 @@ func (e *Engine) scanLocal(ctx context.Context, base map[string]Base) (map[strin
 			return err
 		}
 		rel := filepath.ToSlash(relOS)
-		if ignored(rel) {
+		if ignored(rel) || slices.Contains(e.cfg.Skip, rel) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if d.IsDir() {
+			// Another synced space. Without this, one that is no longer configured
+			// would be uploaded into this one.
+			if _, err := os.Lstat(filepath.Join(p, markerName)); err == nil {
+				return filepath.SkipDir
+			}
 			out[rel] = Local{Dir: true}
 			return nil
 		}
@@ -391,7 +416,7 @@ func (e *Engine) scanRemote(ctx context.Context) (map[string]Remote, error) {
 		if ctx.Err() != nil {
 			return
 		}
-		dir := path.Join("/", rel)
+		dir := e.rpath(rel)
 		es, err := e.cfg.API.List(ctx, dir)
 		if err == nil && len(es) == 0 {
 			// A folder that is missing or unreadable also lists as empty.
@@ -412,6 +437,10 @@ func (e *Engine) scanRemote(ctx context.Context) (map[string]Remote, error) {
 			if en.Name == "" || en.Name == "." || en.Name == ".." || strings.Contains(en.Name, "/") {
 				cancel(fmt.Errorf("nas returned an invalid name %q in %s", en.Name, dir))
 				return
+			}
+			if slices.Contains(e.cfg.Skip, p) {
+				e.clash[p] = "not synced: a shared space uses this name"
+				continue
 			}
 			if ignored(p) {
 				if en.IsDir() {
@@ -459,7 +488,7 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 			return
 		}
 		conflict, err := e.apply(ctx, op, deadline)
-		if isNet(err) {
+		if IsNet(err) {
 			if ctx.Err() == nil { // one bad file must not block the others forever
 				e.fail(op.Path, err)
 			}
@@ -558,7 +587,7 @@ func (e *Engine) fail(p string, err error) {
 	f.count++
 	f.msg = err.Error()
 	limit := time.Hour
-	if isNet(err) {
+	if IsNet(err) {
 		limit = 4 * time.Minute
 	}
 	f.next = time.Now().Add(min(e.cfg.Backoff<<min(f.count-1, 6), limit))
@@ -566,7 +595,7 @@ func (e *Engine) fail(p string, err error) {
 }
 
 func (e *Engine) apply(ctx context.Context, op Op, deadline time.Time) (conflict string, err error) {
-	name, rpath := e.abs(op.Path), path.Join("/", op.Path)
+	name, rpath := e.abs(op.Path), e.rpath(op.Path)
 	switch op.Kind {
 	case Forget:
 		return "", e.st.forget(op.Path)
@@ -616,7 +645,7 @@ func (e *Engine) apply(ctx context.Context, op Op, deadline time.Time) (conflict
 
 // sameRemote checks that the NAS still holds what the scan saw.
 func (e *Engine) sameRemote(ctx context.Context, rel string, want *Remote) error {
-	got, err := e.cfg.API.Stat(ctx, path.Join("/", rel))
+	got, err := e.cfg.API.Stat(ctx, e.rpath(rel))
 	if errors.Is(err, fs.ErrNotExist) {
 		if want == nil {
 			return nil
@@ -638,7 +667,7 @@ func (e *Engine) deleteRemote(ctx context.Context, op Op) error {
 			return err
 		}
 	} else {
-		got, err := e.cfg.API.Stat(ctx, path.Join("/", op.Path))
+		got, err := e.cfg.API.Stat(ctx, e.rpath(op.Path))
 		if err != nil {
 			return err
 		}
@@ -646,7 +675,7 @@ func (e *Engine) deleteRemote(ctx context.Context, op Op) error {
 			return errChanged // something new is in there
 		}
 	}
-	if err := e.cfg.API.Recycle(ctx, path.Join("/", op.Path)); err != nil {
+	if err := e.cfg.API.Recycle(ctx, e.rpath(op.Path)); err != nil {
 		return err
 	}
 	return e.st.forget(op.Path)
@@ -662,7 +691,7 @@ func (e *Engine) moveRemote(ctx context.Context, op Op) error {
 	if err := e.sameRemote(ctx, op.Path, nil); err != nil {
 		return err
 	}
-	if err := e.cfg.API.Move(ctx, path.Join("/", op.From), path.Join("/", op.Path)); err != nil {
+	if err := e.cfg.API.Move(ctx, e.rpath(op.From), e.rpath(op.Path)); err != nil {
 		var ae *oneapi.Error
 		if errors.As(err, &ae) && !oneapi.IsAuth(err) {
 			// For example, a name clash in the old folder. Upload it instead.
@@ -681,7 +710,7 @@ func (e *Engine) record(ctx context.Context, op Op) error {
 	var got oneapi.Entry
 	var err error
 	for try := range 5 {
-		got, err = e.cfg.API.Stat(ctx, path.Join("/", op.Path))
+		got, err = e.cfg.API.Stat(ctx, e.rpath(op.Path))
 		if err == nil && got.Size == op.Local.Size {
 			return e.st.put(op.Path, Base{Size: op.Local.Size, Hash: op.Local.Hash, LocalMTime: op.Local.MTime, RemoteTime: got.Time})
 		}
@@ -754,7 +783,7 @@ func (e *Engine) upload(ctx context.Context, op Op, deadline time.Time) error {
 		}
 		start := time.Now()
 		cctx, cancel := context.WithTimeout(ctx, e.cfg.ChunkTimeout)
-		id, err := e.cfg.API.UploadChunk(cctx, oneapi.Chunk{Dir: path.Dir("/" + op.Path), Name: path.Base(op.Path),
+		id, err := e.cfg.API.UploadChunk(cctx, oneapi.Chunk{Dir: path.Dir(e.rpath(op.Path)), Name: path.Base(op.Path),
 			ID: up.id, Offset: up.offset, Total: size, Replace: replace, Data: buf})
 		cancel()
 		if errors.Is(err, oneapi.ErrUploadGone) {
@@ -871,7 +900,7 @@ func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp stri
 		defer cancel(nil)
 		timer := time.AfterFunc(e.cfg.IdleTimeout, func() { cancel(errors.New("download stalled")) })
 		defer timer.Stop()
-		rc, err := e.cfg.API.Open(dctx, path.Join("/", op.Path), off)
+		rc, err := e.cfg.API.Open(dctx, e.rpath(op.Path), off)
 		if err != nil {
 			if cause := context.Cause(dctx); cause != nil {
 				return "", cause

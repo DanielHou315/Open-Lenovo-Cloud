@@ -21,6 +21,25 @@ The files belong to user 1000 unless `OLC_UID` and `OLC_GID` say otherwise.
 database and `machine-id`. **Keep `machine-id`.** Every new one registers another device with the
 Lenovo account, and after several the account refuses new ones (`ret=203`).
 
+## Shared spaces
+
+By default only the personal space is synced. The public space and group spaces are separate folders on
+the NAS, so name the ones you want in `OLC_SPACES`, as `local folder=NAS path`:
+
+```sh
+OLC_SPACES="public=public"                                    # the whole public space
+OLC_SPACES="Films=public/films,Family=group/<id>"             # one folder of it, and a group space
+```
+
+Each becomes a subfolder of the synced folder, with its own database, marker and deletion check.
+
+- **It is a full, two-way copy.** Check the size first, and remember that deleting a file here deletes
+  it for everyone who uses that space.
+- Everyone who can see the space also sees a small `.olc-sync` file in it.
+- The local subfolder must be new or empty the first time, so that private files are never published.
+- After removing an entry from `OLC_SPACES`, its local folder stays as it is and is no longer synced.
+- Large spaces take minutes to list, so they are checked less often than `OLC_INTERVAL`.
+
 ## What to expect
 
 - Local changes start syncing within seconds. Changes on the NAS are found by listing it every

@@ -45,7 +45,7 @@ type pending struct {
 }
 
 func newFakeNAS() *fakeNAS {
-	return &fakeNAS{files: map[string]*node{"/": {dir: true}}, uploads: map[string]*pending{}, clock: 1700000000, calls: map[string]int{}}
+	return &fakeNAS{files: map[string]*node{"/": {dir: true}, "public": {dir: true}}, uploads: map[string]*pending{}, clock: 1700000000, calls: map[string]int{}}
 }
 
 func (n *fakeNAS) setHook(f func(kind, p string) string) {
@@ -76,7 +76,7 @@ func (n *fakeNAS) free(p string) string {
 }
 
 func (n *fakeNAS) mkdirs(p string) {
-	for ; p != "/"; p = path.Dir(p) {
+	for ; p != "/" && p != "."; p = path.Dir(p) {
 		if n.files[p] == nil {
 			n.files[p] = &node{dir: true, time: n.clock}
 		}
@@ -258,6 +258,11 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if l, ok := q.Params.Path.([]any); ok {
 			p = l[0].(string)
 		}
+		if p == "public" && q.Params.Cmd == "attributes" { // needs the slash, unlike other folders
+			fail(-40004)
+			return
+		}
+		p = path.Clean(p)
 		after := gate(q.Method+q.Params.Cmd, p)
 		if q.Method == "list" {
 			if n.hook != nil && n.hook("list", p) == "empty" {

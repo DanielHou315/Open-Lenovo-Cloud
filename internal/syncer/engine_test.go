@@ -84,11 +84,17 @@ func (r *rig) write(rel, data string) {
 func (r *rig) rwrite(rel, data string) {
 	r.nas.mu.Lock()
 	defer r.nas.mu.Unlock()
-	r.nas.mkdirs(path.Dir("/" + rel))
-	r.nas.files["/"+rel] = &node{data: data, time: r.nas.tick()}
+	r.nas.mkdirs(path.Dir(r.rpath(rel)))
+	r.nas.files[r.rpath(rel)] = &node{data: data, time: r.nas.tick()}
 }
 
-func (r *rig) rremove(rel string) { r.nas.mu.Lock(); defer r.nas.mu.Unlock(); r.nas.remove("/" + rel) }
+func (r *rig) rremove(rel string) {
+	r.nas.mu.Lock()
+	defer r.nas.mu.Unlock()
+	r.nas.remove(r.rpath(rel))
+}
+
+func (r *rig) rpath(rel string) string { return r.e.rpath(rel) }
 
 func (r *rig) cycle() Result {
 	r.t.Helper()
@@ -134,7 +140,8 @@ func (r *rig) trees() (local, remote map[string]string) {
 	r.nas.mu.Lock()
 	defer r.nas.mu.Unlock()
 	for p, f := range r.nas.files {
-		if rel := strings.TrimPrefix(p, "/"); rel != "" && !ignored(rel) {
+		rel, inside := strings.CutPrefix(p, strings.TrimSuffix(r.rpath(""), "/")+"/")
+		if inside && rel != "" && !ignored(rel) {
 			remote[rel] = f.data
 			if f.dir {
 				remote[rel] = "<dir>"
@@ -214,6 +221,66 @@ func TestDeletesGoToTrash(t *testing.T) {
 	}
 	if got := r.trashed(); !reflect.DeepEqual(got, []string{"three"}) {
 		t.Fatalf("local trash: %q", got)
+	}
+}
+
+func TestSpacesStayApart(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Skip = []string{"shared"} })
+	cfg := r.cfg
+	cfg.Root, cfg.Remote, cfg.Skip, cfg.DBFile = filepath.Join(r.root, "shared"), "public", nil, r.cfg.DBFile+"2"
+	os.Mkdir(cfg.Root, 0o755)
+	shared, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	r.nas.files["public/theirs"] = &node{data: "theirs", time: 1}
+	both := func() Result {
+		t.Helper()
+		var res Result
+		for range 3 {
+			res = r.cycle()
+			if _, err := shared.Cycle(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return res
+	}
+	r.write("mine", "mine")
+	r.write("shared/new", "new")
+	both()
+	if b, _ := os.ReadFile(filepath.Join(r.root, "shared/theirs")); string(b) != "theirs" {
+		t.Fatalf("not downloaded: %q", b)
+	}
+	if r.nas.files["public/new"] == nil || r.nas.files["/mine"] == nil {
+		t.Fatal("not uploaded")
+	}
+	check := func() {
+		t.Helper()
+		if r.nas.files["/shared"] != nil || r.nas.files["public/mine"] != nil {
+			t.Fatal("files ended up in the wrong space")
+		}
+	}
+	check()
+	// No longer configured: the folder stays behind and must not move into the personal space.
+	r.e.cfg.Skip = nil
+	both()
+	check()
+	// A personal folder of the same name is left alone, and reported.
+	r.e.cfg.Skip = []string{"shared"}
+	r.rwrite("shared/x", "x")
+	if res := both(); res.Failed["shared"] == "" || r.nas.files["/shared/x"] == nil {
+		t.Fatalf("name clash: %+v", res)
+	}
+}
+
+func TestMistypedSpaceIsNotCreated(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Remote = "public/flims" })
+	if _, err := r.e.Cycle(context.Background()); !errors.Is(err, ErrMarker) {
+		t.Fatal(err)
+	}
+	if r.nas.files["public/flims"] != nil {
+		t.Fatal("created")
 	}
 }
 
@@ -649,7 +716,11 @@ func TestRandomised(t *testing.T) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			rng := rand.New(rand.NewSource(int64(seed)))
-			r := newRig(t)
+			r := newRig(t, func(c *Config) {
+				if seed%2 == 1 {
+					c.Remote = "public"
+				}
+			})
 			r.nas.rng = rand.New(rand.NewSource(int64(seed) + 1e6))
 			names := []string{"a", "b.txt", "d/a", "d/b.txt", "d/e/c", "f/a", "f", "d/e"}
 			live := map[string]bool{} // every version that must exist somewhere
@@ -678,8 +749,8 @@ func TestRandomised(t *testing.T) {
 						live[data] = true
 					case 2, 3: // write there
 						r.nas.mu.Lock()
-						f, parent := r.nas.files["/"+name], r.nas.files[path.Dir("/"+name)]
-						grand := r.nas.files[path.Dir(path.Dir("/"+name))]
+						f, parent := r.nas.files[r.rpath(name)], r.nas.files[path.Dir(r.rpath(name))]
+						grand := r.nas.files[path.Dir(path.Dir(r.rpath(name)))]
 						bad := (f != nil && f.dir) || (parent != nil && !parent.dir) || (grand != nil && !grand.dir)
 						if !bad && f != nil {
 							delete(live, f.data)

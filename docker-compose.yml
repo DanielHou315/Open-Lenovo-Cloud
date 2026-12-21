@@ -9,6 +9,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       OLC_INTERVAL: ${OLC_INTERVAL:-5m}
+      OLC_SPACES: ${OLC_SPACES:-} # shared spaces, like public=public
     volumes:
       # Credentials, device identity and sync database. Keep and back up this folder.
       - type: bind
