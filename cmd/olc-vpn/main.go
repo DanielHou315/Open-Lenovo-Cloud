@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -32,7 +31,7 @@ func (f *forwardList) Set(v string) error {
 
 func main() {
 	var (
-		mode         = flag.String("mode", "forward", "operating mode: login, refresh, forward (rootless TCP/SMB proxy), tun (full L3 TUN), probe (verify NAS services)")
+		mode         = flag.String("mode", "forward", "operating mode: login, refresh, forward (rootless TCP proxy), tun (full L3 TUN), probe (verify NAS services)")
 		account      = flag.String("account", os.Getenv("MEMENET_ACCOUNT"), "MemeNet account (env: MEMENET_ACCOUNT)")
 		password     = flag.String("password", os.Getenv("MEMENET_PASSWORD"), "MemeNet password (env: MEMENET_PASSWORD)")
 		hashedPW     = flag.Bool("hashed", strings.EqualFold(os.Getenv("MEMENET_HASHED_PASSWORD"), "true"), "password is already a 32-char hex MD5 hash")
@@ -45,15 +44,13 @@ func main() {
 		callbackURL  = flag.String("callback-url", lenovo.DefaultCallbackURL, "Passport redirect callback URL for -mode login")
 		loginCode    = flag.String("code", "", "non-interactive Passport wust code or full callback URL for -mode login")
 		outputFmt    = flag.String("format", "shell", "output format for -mode login/refresh: shell (export ...), env (KEY=VAL), json")
-		smbListen    = flag.String("smb", "127.0.0.1:4445", "local listen address for SMB (:445) forwarding (empty to disable)")
 		httpListen   = flag.String("http", "127.0.0.1:8080", "local listen address for HTTP (:80: /oneapi, /qbt, /jsonrpc) forwarding (empty to disable)")
-		afpListen    = flag.String("afp", "", "optional local listen address for AFP (:548) forwarding (e.g. 127.0.0.1:5480)")
-		dlnaListen   = flag.String("dlna", "", "optional local listen address for MiniDLNA (:8200) forwarding (e.g. 127.0.0.1:8200)")
 		tunName      = flag.String("tun-name", "olc0", "TUN interface name (Linux only; macOS auto-assigns utunN)")
+		machineID    = flag.String("machine-id", os.Getenv("MEMENET_MACHINE_ID"), "fixed device identity (env: MEMENET_MACHINE_ID); the default follows the hostname, and every new one uses up a device slot of the account")
 		mtu          = flag.Int("mtu", 1400, "tunnel MTU")
 		extraFwds    forwardList
 	)
-	flag.Var(&extraFwds, "L", "extra TCP forward in form localAddr=remotePort (repeatable, e.g. -L 0.0.0.0:445=445)")
+	flag.Var(&extraFwds, "L", "extra TCP forward in form localAddr=remotePort (repeatable, e.g. -L 127.0.0.1:8200=8200)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -120,6 +117,7 @@ func main() {
 		ASHost:         *asHost,
 		ASPort:         *asPort,
 		AlgoLevel:      *algoLevel,
+		MachineID:      *machineID,
 		Logf:           log.Printf,
 	})
 	if err != nil {
@@ -150,6 +148,13 @@ func main() {
 	case "forward", "probe":
 		targetVIP := resolveTargetVIP(*nasVIPFlag, cl.ClientVIP(), sess, cl.Devices())
 		if targetVIP == nil {
+			wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if ps, err := cl.WaitPeers(wctx); err == nil {
+				targetVIP = ps[0].VIP
+			}
+			cancel()
+		}
+		if targetVIP == nil {
 			log.Fatalf("could not determine NAS virtual IP (pass -nas-vip or set NAS_VIP)")
 		}
 		ns, err := netstack.New(ctx, cl.ClientVIP(), uint32(*mtu), cl, log.Printf)
@@ -169,17 +174,8 @@ func main() {
 			port   uint16
 		}
 		var specs []fwdSpec
-		if *smbListen != "" {
-			specs = append(specs, fwdSpec{"SMB", *smbListen, 445})
-		}
 		if *httpListen != "" {
 			specs = append(specs, fwdSpec{"HTTP (/oneapi, /qbt, /jsonrpc)", *httpListen, 80})
-		}
-		if *afpListen != "" {
-			specs = append(specs, fwdSpec{"AFP (Netatalk)", *afpListen, 548})
-		}
-		if *dlnaListen != "" {
-			specs = append(specs, fwdSpec{"MiniDLNA", *dlnaListen, 8200})
 		}
 		for _, raw := range extraFwds {
 			parts := strings.SplitN(raw, "=", 2)
@@ -374,32 +370,12 @@ func resolveTargetVIP(override string, selfVIP net.IP, sess *lenovo.Session, dev
 func runProbe(ctx context.Context, ns *netstack.Stack, vip net.IP) {
 	log.Printf("probing NAS %s over pure-Go MemeNet tunnel...", vip)
 
-	// 1. SMB2/3 Negotiate
-	t0 := time.Now()
-	dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	conn, err := ns.DialTCP(dctx, vip, 445)
-	cancel()
-	if err != nil {
-		log.Printf("  SMB  (:445): FAILED (%v)", err)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		status, dialect, err := probeSMB2Negotiate(conn)
-		conn.Close()
-		if err != nil {
-			log.Printf("  SMB  (:445): TCP open, negotiate error: %v", err)
-		} else {
-			log.Printf("  SMB  (:445): OK status=0x%08x dialect=0x%04x (%v)", status, dialect, time.Since(t0).Round(time.Millisecond))
-		}
-	}
-
-	// 2. HTTP /qbt/api/v2/app/version + MiniDLNA
 	for _, tc := range []struct {
 		name string
 		port uint16
 		req  string
 	}{
 		{"HTTP /qbt", 80, "GET /qbt/api/v2/app/version HTTP/1.1\r\nHost: nas\r\nConnection: close\r\n\r\n"},
-		{"MiniDLNA", 8200, "GET /rootDesc.xml HTTP/1.1\r\nHost: nas\r\nConnection: close\r\n\r\n"},
 	} {
 		t0 := time.Now()
 		dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
@@ -417,53 +393,6 @@ func runProbe(ctx context.Context, ns *netstack.Stack, vip net.IP) {
 		firstLine := strings.SplitN(string(buf[:n]), "\r\n", 2)[0]
 		log.Printf("  %-10s (:%d): %s (%v)", tc.name, tc.port, firstLine, time.Since(t0).Round(time.Millisecond))
 	}
-
-	// 3. AFP (:548)
-	t0 = time.Now()
-	dctx, cancel = context.WithTimeout(ctx, 6*time.Second)
-	c, err := ns.DialTCP(dctx, vip, 548)
-	cancel()
-	if err != nil {
-		log.Printf("  AFP  (:548): FAILED (%v)", err)
-	} else {
-		c.Close()
-		log.Printf("  AFP  (:548): TCP OK (%v)", time.Since(t0).Round(time.Millisecond))
-	}
-}
-
-func probeSMB2Negotiate(c net.Conn) (status uint32, dialect uint16, err error) {
-	pkt := make([]byte, 64+36+6)
-	copy(pkt[0:4], "\xfeSMB")
-	binary.LittleEndian.PutUint16(pkt[4:6], 64)  // StructureSize
-	binary.LittleEndian.PutUint16(pkt[14:16], 1) // CreditRequest
-	// Negotiate body at offset 64
-	binary.LittleEndian.PutUint16(pkt[64:66], 36) // StructureSize
-	binary.LittleEndian.PutUint16(pkt[66:68], 3)  // DialectCount
-	binary.LittleEndian.PutUint16(pkt[68:70], 1)  // SecurityMode
-	binary.LittleEndian.PutUint16(pkt[100:102], 0x0202)
-	binary.LittleEndian.PutUint16(pkt[102:104], 0x0210)
-	binary.LittleEndian.PutUint16(pkt[104:106], 0x0300)
-
-	var nb [4]byte
-	binary.BigEndian.PutUint32(nb[:], uint32(len(pkt)))
-	if _, err := c.Write(append(nb[:], pkt...)); err != nil {
-		return 0, 0, err
-	}
-	if _, err := io.ReadFull(c, nb[:]); err != nil {
-		return 0, 0, err
-	}
-	n := binary.BigEndian.Uint32(nb[:]) & 0x00ffffff
-	if n < 70 || n > 65536 {
-		return 0, 0, fmt.Errorf("unexpected SMB response length %d", n)
-	}
-	resp := make([]byte, n)
-	if _, err := io.ReadFull(c, resp); err != nil {
-		return 0, 0, err
-	}
-	if string(resp[:4]) != "\xfeSMB" {
-		return 0, 0, fmt.Errorf("non-SMB2 header %x", resp[:4])
-	}
-	return binary.LittleEndian.Uint32(resp[8:12]), binary.LittleEndian.Uint16(resp[68:70]), nil
 }
 
 func envInt(key string, def int) int {
