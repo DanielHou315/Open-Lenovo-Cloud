@@ -5,12 +5,9 @@ the MemeNet VPN. The folder is an ordinary one: share it over SMB from the host 
 
 ## Setup
 
-Put the settings in `.envrc` (see `.envrc.example`), or export them:
-
-```sh
-export OLC_SYNC_DIR=/path/to/folder
-export OLC_SPACES="Me=/,Public=public"
-```
+Copy the olc-sync part of `.envrc.example` into `.envrc`, adjust it, and run `direnv allow`.
+`docker-compose.yml` reads the settings from there, so run `docker compose` in this folder. Without
+direnv, run `source .envrc` first.
 
 ```sh
 mkdir -p "$OLC_SYNC_DIR"
@@ -29,6 +26,7 @@ After changing a setting, run `docker compose up -d` again.
 | `OLC_SPACES` | What to sync, see below. | `Personal=/` |
 | `OLC_INTERVAL` | How often to look for changes on the NAS. | `5m` |
 | `OLC_UID`, `OLC_GID` | Owner of the local files. | `1000` |
+| `TZ` | Time zone of the log and status times. | `UTC` |
 | `XDG_DATA_HOME` | Its `open-lenovo-cloud` folder holds credentials and databases. | `~/.local/share` |
 
 That data folder contains `session.json` (credentials), one `sync.<name>.db` per space, and

@@ -1,4 +1,23 @@
-# Copy to .envrc and fill in your credentials (never commit .envrc).
+# Copy to .envrc, adjust, and run `direnv allow` (never commit .envrc).
+
+# --- olc-sync: docker-compose.yml reads these; see docs/sync.md ---
+# The local folder; it must exist. Every space gets a subfolder in it.
+export OLC_SYNC_DIR="/backup-pool/LenovoCloud"
+# What to sync, as name=NAS path[:keep],... Paths: / (personal), public, public/<folder>, group/<id>.
+# With :keep, files deleted or moved away locally stay on the NAS.
+export OLC_SPACES="Daniel=/,Public=public"
+# How often to look for changes on the NAS
+export OLC_INTERVAL="5m"
+# Owner of the local files
+export OLC_UID="1000"
+export OLC_GID="1000"
+# Time zone of the log and status times
+export TZ="America/Los_Angeles"
+# Optional: credentials and databases go to $XDG_DATA_HOME/open-lenovo-cloud (default ~/.local/share)
+# export XDG_DATA_HOME="$HOME/.local/share"
+# --- end of olc-sync ---
+
+# The rest is only for the olc-vpn diagnostics. olc-sync signs in with `olc-sync login` instead.
 # Run `./scripts/lenovo-login.sh` (or `olc-vpn -mode login`) to sign in via
 # Lenovo Passport and print these values automatically.
 
@@ -18,15 +37,3 @@ export LENOVO_ACCESS_TOKEN=""
 export LENOVO_REFRESH_TOKEN=""
 # Optional: JSON file storing credentials and rotated tokens (mode 0600, gitignored)
 export OLC_STATE_FILE=""
-
-# olc-sync in Docker (docs/sync.md). It signs in by itself and needs none of the values above.
-# The local folder; every space gets a subfolder in it
-export OLC_SYNC_DIR=""
-# What to sync, as name=NAS path[:keep],... Paths: / (personal), public, public/<folder>, group/<id>.
-# With :keep, files deleted or moved away locally stay on the NAS.
-export OLC_SPACES="Personal=/"
-# Optional: how often to look for changes on the NAS
-export OLC_INTERVAL="5m"
-# Optional: owner of the local files
-export OLC_UID="1000"
-export OLC_GID="1000"
