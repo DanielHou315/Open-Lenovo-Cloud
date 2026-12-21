@@ -10,7 +10,7 @@ export OLC_SYNC_DIR=/path/to/folder           # or put it in .env next to docker
 mkdir -p "$OLC_SYNC_DIR"
 mkdir -p -m 700 "${XDG_DATA_HOME:-$HOME/.local/share}/open-lenovo-cloud"
 docker compose build
-docker compose run --rm olc-sync login        # open the URL, sign in, paste the address you land on
+docker compose run --rm olc-sync login        # sign in, then paste the address of the icon-only page you land on
 docker compose up -d
 docker compose exec olc-sync olc-sync status
 ```
