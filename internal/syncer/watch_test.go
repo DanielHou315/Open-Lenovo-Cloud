@@ -9,7 +9,7 @@ import (
 
 func TestWatch(t *testing.T) {
 	root := t.TempDir()
-	ch, err := Watch(t.Context(), root, 20*time.Millisecond, t.Logf, "other")
+	ch, err := Watch(t.Context(), root, 20*time.Millisecond, t.Logf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,6 +33,4 @@ func TestWatch(t *testing.T) {
 	os.MkdirAll(filepath.Join(root, tmpDir), 0o755)
 	os.WriteFile(filepath.Join(root, tmpDir, "f"), []byte("x"), 0o644)
 	expect("our own temporary files", false)
-	os.MkdirAll(filepath.Join(root, "other/x"), 0o755)
-	expect("a skipped folder", false)
 }

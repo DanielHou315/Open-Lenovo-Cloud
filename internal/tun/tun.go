@@ -13,7 +13,7 @@ type PacketTransport interface {
 	WriteIPv4(pkt []byte) error
 }
 
-// Device represents an OS kernel L3 TUN device (utun on macOS, /dev/net/tun on Linux).
+// Device represents an OS kernel L3 TUN device (/dev/net/tun).
 type Device interface {
 	Name() string
 	ReadIPv4(buf []byte) (int, error)

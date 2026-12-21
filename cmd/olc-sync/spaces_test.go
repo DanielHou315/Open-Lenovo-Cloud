@@ -8,18 +8,26 @@ import (
 )
 
 func TestParseSpaces(t *testing.T) {
-	got, err := parseSpaces(" public=public/, 电影=group/1_a/电影 ,")
-	if err != nil || len(got) != 3 || got[0].Remote != "/" || got[1].Remote != "public" || got[2].Name != "电影" || got[2].Remote != "group/1_a/电影" {
+	got, err := parseSpaces(" Me=/ ,Public=public/, 电影=group/1_a/电影:keep ,")
+	want := []space{{Name: "Me", Remote: "/"}, {Name: "Public", Remote: "public"}, {Name: "电影", Remote: "group/1_a/电影", Keep: true}}
+	if err != nil || len(got) != len(want) {
 		t.Fatalf("%+v, %v", got, err)
 	}
-	for _, bad := range []string{"public", "=public", "a/b=public", ".olc-tmp=public", "a=/", "a=/public", "a=../x", "a=public/../x",
-		"a=public,b=public/x", "a=public/x,b=public", "a=public,A=group/1"} {
+	for i := range want {
+		if *got[i] != want[i] {
+			t.Errorf("got %+v, want %+v", *got[i], want[i])
+		}
+	}
+	for _, bad := range []string{"", ",", "public", "=public", "a/b=public", ".x=public", "a=:keep", "a=../x", "a=public/../x",
+		"a=/,b=/docs", "a=public,b=public/x", "a=public/x,b=public", "a=public,A=group/1"} {
 		if _, err := parseSpaces(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	if _, err := parseSpaces("a=public/x,b=public/xy"); err != nil {
-		t.Error(err)
+	for _, good := range []string{defaultSpaces, "a=public/x,b=public/xy", "a=/docs,b=/pics", "a=/public,b=public"} {
+		if _, err := parseSpaces(good); err != nil {
+			t.Error(err)
+		}
 	}
 }
 
@@ -36,7 +44,7 @@ func TestPrepareNeverSharesExistingFiles(t *testing.T) {
 	if err := s.prepare(data, root); err == nil {
 		t.Fatal("would upload existing files to a shared space")
 	}
-	if err := os.WriteFile(s.dbFile(data), nil, 0o600); err != nil {
+	if err := os.WriteFile(dbFile(data, s.Name), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	os.RemoveAll(filepath.Join(root, "public")) // for example, the disk is not mounted
@@ -48,29 +56,32 @@ func TestPrepareNeverSharesExistingFiles(t *testing.T) {
 	}
 }
 
-func TestReportNeedsAttention(t *testing.T) {
+func TestCommandsOnSpaces(t *testing.T) {
 	data := t.TempDir()
-	d := &daemon{data: data, st: status{Spaces: []spaceStatus{{}, {Name: "public"}}}}
-	fresh := func(i int, state, id string) {
-		d.space(i, state, "", func(s *spaceStatus) { s.LastSync, s.Result.DeleteID = time.Now(), id })
+	d := &daemon{data: data, st: status{Spaces: []spaceStatus{{Name: "Me"}, {Name: "Public"}}}}
+	fresh := func(i int, id string) {
+		d.space(i, "x", "", func(s *spaceStatus) { s.LastSync, s.Result.DeleteID = time.Now(), id })
+	}
+	check := func(why string, err error, ok bool) {
+		t.Helper()
+		if (err == nil) != ok {
+			t.Fatalf("%s: %v", why, err)
+		}
 	}
 	d.report("connected", "")
-	fresh(0, "up to date", "")
-	fresh(1, "up to date", "")
-	if err := showStatus(data, true); err != nil {
-		t.Fatal(err)
-	}
-	fresh(1, "waiting for approval", "abc")
-	if err := showStatus(data, true); err == nil {
-		t.Fatal("a held-back deletion in a shared space went unnoticed")
-	}
-	if err := approve(data, "wrong"); err == nil {
-		t.Fatal("approved a wrong ID")
-	}
-	if err := approve(data, "abc"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(data, "sync.public.db")); err != nil {
+	fresh(0, "")
+	check("never synced", showStatus(data, true), false)
+	check("unknown space", setPaused(data, "../x", true), false)
+	check("pause", setPaused(data, "Public", true), true)
+	check("a paused space is fine", showStatus(data, true), true)
+	check("resume", setPaused(data, "Public", false), true)
+	check("resume twice", setPaused(data, "Public", false), false)
+	fresh(1, "abc")
+	check("held-back deletion", showStatus(data, true), false)
+	check("approve a wrong ID", approve(data, "wrong"), false)
+	check("approve", approve(data, "abc"), true)
+	if _, err := os.Stat(dbFile(data, "Public")); err != nil {
 		t.Fatalf("approval went elsewhere: %v", err)
 	}
+	check("nothing to fetch", fetch(data, "Public", ""), false)
 }

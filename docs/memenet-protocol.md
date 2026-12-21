@@ -2,7 +2,7 @@
 
 Recovered from `sdvnd` (`3.0.0.1931`, x86_64) and `smartfamily` (`2.0.6`) in 联想个人云.
 This document specifies the exact wire protocol required to implement an open-source client in Go
-(supporting both userspace TCP/SMB forwarding and full TUN mode on macOS and Linux).
+(supporting both userspace TCP/SMB forwarding and full TUN mode on Linux).
 
 ## 1. Overview & Static Lenovo Parameters
 
@@ -322,7 +322,7 @@ Wire format when SA is active:
   - Verify HMAC + decrypt via GW SA, verify `cmd == 1`.
   - Strip 14-byte Ethernet header (check `ethertype == 0x0800` for IPv4; respond to `0x0806` ARP if needed) and deliver the raw IPv4 packet to either:
     - **Userspace TCP/IP stack** (`gvisor` netstack) for rootless TCP/SMB/HTTP port forwarding, OR
-    - **Kernel TUN interface** (`utun` on macOS, `/dev/net/tun` on Linux) for full system-wide VPN access.
+    - **Kernel TUN interface** (`/dev/net/tun`, Linux) for full system-wide VPN access.
 
 ---
 

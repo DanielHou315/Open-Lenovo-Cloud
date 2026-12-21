@@ -18,6 +18,7 @@ type fakeNAS struct {
 	mu       sync.Mutex
 	files    map[string]*node // absolute path -> node
 	recycled []string         // contents
+	asked    []string         // the part of recycled that the client asked for
 	uploads  map[string]*pending
 	clock    int64
 	nextID   int
@@ -100,6 +101,15 @@ func (n *fakeNAS) remove(p string) {
 		}
 		delete(n.files, q)
 	}
+}
+
+func (n *fakeNAS) contents(p string) (out []string) {
+	for _, q := range append(n.under(p), p) {
+		if f := n.files[q]; f != nil && !f.dir {
+			out = append(out, f.data)
+		}
+	}
+	return out
 }
 
 func (n *fakeNAS) rename(from, to string) {
@@ -306,6 +316,7 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			n.mkdirs(q.Params.Todir)
 			n.rename(p, n.free(path.Join(q.Params.Todir, path.Base(p))))
 		case "delete":
+			n.asked = append(n.asked, n.contents(p)...)
 			n.remove(p)
 		}
 		after()

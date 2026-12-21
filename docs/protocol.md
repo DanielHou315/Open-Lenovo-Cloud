@@ -78,7 +78,7 @@ Methods with `cmd` list the commands. Param names are as the client sends them.
 | `/oneapi/sys` | `getversion`, `hdsmart`, `hdinfo`, `upgrade`, `install`, `reboot`, `halt`, `mysql`, `usbmount` | |
 | `/oneapi/v1/sys` | `feature`, `stat`, `sn`, `hdinfo`, `hdgroup`, `raidsync`, `disktest`, `led`, `switchAutoUpgrade` | |
 | `/oneapi/net`, `/oneapi/v1/net` | `infowire`, `ifconfig`, `getwire`, `setwire` | `iface` |
-| `/oneapi/v1/user` | `fperm`, group spaces (`list`, `add`, `del`, `add_member`, …) | |
+| `/oneapi/v1/user` | `fperm`, `group_space` (`cmd`: `list`, `add`, `del`, `add_member`, …) | **Verified:** `list` returns each group's `name` and `path` |
 | `/oneapi/v1/app/samba` | `conf` | `guest`, `visiable`, `dirs` |
 | `/oneapi/v1/app/dlna` | `conf`, `rescan` | `path` |
 | `/oneapi/v1/app/download` | `auth`, `scan` | offline (BT) download permissions |
