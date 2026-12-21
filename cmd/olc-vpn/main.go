@@ -45,7 +45,7 @@ func main() {
 		loginCode    = flag.String("code", "", "non-interactive Passport wust code or full callback URL for -mode login")
 		outputFmt    = flag.String("format", "shell", "output format for -mode login/refresh: shell (export ...), env (KEY=VAL), json")
 		httpListen   = flag.String("http", "127.0.0.1:8080", "local listen address for HTTP (:80: /oneapi, /qbt, /jsonrpc) forwarding (empty to disable)")
-		tunName      = flag.String("tun-name", "olc0", "TUN interface name (Linux only; macOS auto-assigns utunN)")
+		tunName      = flag.String("tun-name", "olc0", "TUN interface name")
 		machineID    = flag.String("machine-id", os.Getenv("MEMENET_MACHINE_ID"), "fixed device identity (env: MEMENET_MACHINE_ID); the default follows the hostname, and every new one uses up a device slot of the account")
 		mtu          = flag.Int("mtu", 1400, "tunnel MTU")
 		extraFwds    forwardList
