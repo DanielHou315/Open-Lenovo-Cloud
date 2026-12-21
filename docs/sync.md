@@ -39,7 +39,7 @@ Run them with `docker compose exec olc-sync olc-sync <command>`.
 
 | Command | Meaning |
 | --- | --- |
-| `status` | What every space is doing, and any problems. `--check` exits with an error if something needs attention. |
+| `status` | What every space is doing, with progress and an estimate during transfers, and any problems. `--check` exits with an error if something needs attention; a long first sync counts as fine while it moves. |
 | `spaces` | The folders on the NAS with their sizes, and which are synced. Refreshed on connecting, at most hourly. |
 | `pause <space>`, `resume <space>` | Switch one space off and on. Lasts across restarts. |
 | `approve <id>` | Allow a large deletion that is being held back. |
@@ -106,8 +106,8 @@ Each run (`internal/syncer`):
    file is still as scanned, and leaves it for the next run if not.
 
 For slow and broken links: uploads go in chunks sized to take about 20 seconds, downloads go to
-`.olc-tmp`, and both resume after a restart. A file appears under its name only when complete. Long
-transfers pause every 10 minutes so that other changes get through.
+`.olc-tmp`, and both resume after a restart. A file appears under its name only when complete. After 10
+minutes a run starts no new transfer, and a long one pauses, so that new changes get through.
 
 NAS behaviour that the code depends on is listed at the top of `internal/oneapi/client.go`. Two limits
 follow from it: an edit on the NAS that changes neither size nor timestamp goes unnoticed, and uploads

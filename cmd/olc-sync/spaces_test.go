@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/DanielHou315/open-lenovo-cloud/internal/syncer"
 )
 
 func TestParseSpaces(t *testing.T) {
@@ -84,4 +86,11 @@ func TestCommandsOnSpaces(t *testing.T) {
 		t.Fatalf("approval went elsewhere: %v", err)
 	}
 	check("nothing to fetch", fetch(data, "Public", ""), false)
+
+	// A first sync that takes days is fine while it moves, and not once it stops.
+	d.space(1, "syncing", "", func(s *spaceStatus) { s.LastSync, s.Result.DeleteID = time.Time{}, "" })
+	d.progress(1, syncer.Progress{Phase: "transferring", Updated: time.Now()})
+	check("long first sync", showStatus(data, true), true)
+	d.progress(1, syncer.Progress{Phase: "transferring", Updated: time.Now().Add(-time.Hour)})
+	check("stuck first sync", showStatus(data, true), false)
 }

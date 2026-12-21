@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -141,6 +142,8 @@ type spaceStatus struct {
 	Detail   string        `json:"detail,omitempty"`
 	LastSync time.Time     `json:"last_sync"` // last complete comparison of both sides
 	Result   syncer.Result `json:"result"`
+	// Of the cycle that runs now, or ran last.
+	Progress syncer.Progress `json:"progress"`
 }
 
 func readStatus(data string) (status, error) {
@@ -172,7 +175,9 @@ func showStatus(data string, check bool) error {
 		}
 		showSpace(sp)
 		bad = bad || sp.State == "stopped" || sp.Result.DeleteID != ""
-		old = old || time.Since(sp.LastSync) > 2*time.Hour
+		// A first sync can take days; it is fine as long as it moves.
+		moving := sp.State == "syncing" && time.Since(sp.Progress.Updated) < 30*time.Minute
+		old = old || (time.Since(sp.LastSync) > 2*time.Hour && !moving)
 	}
 	switch {
 	case check && bad:
@@ -190,6 +195,21 @@ func showSpace(s spaceStatus) {
 	}
 	if !s.LastSync.IsZero() {
 		fmt.Printf("  last sync: %s (%s ago)\n", s.LastSync.Local().Format(time.DateTime), time.Since(s.LastSync).Round(time.Second))
+	}
+	if p := s.Progress; s.State == "syncing" && p.Phase != "" && p.Phase != "done" {
+		fmt.Printf("  now:       %s", p.Phase)
+		switch p.Phase {
+		case "listing the NAS":
+			fmt.Printf(", %d folders so far", p.Listed)
+		case "transferring":
+			fmt.Printf(", %d of %d files, %s of %s", p.Done, p.Planned, size(p.Bytes), size(p.TotalBytes))
+			if secs := time.Since(p.Started).Seconds(); p.Bytes > 0 && secs > 30 {
+				rate := float64(p.Bytes) / secs
+				left := time.Duration(float64(p.TotalBytes-p.Bytes)/rate) * time.Second
+				fmt.Printf(" at %s/s, about %s left", size(int64(rate)), roughly(left))
+			}
+		}
+		fmt.Println()
 	}
 	fmt.Printf("  files:     %d in sync, %d changes waiting\n", s.Result.Tracked, s.Result.Waiting)
 	if s.Result.Kept > 0 {
@@ -214,6 +234,19 @@ func showSpace(s spaceStatus) {
 		}
 		fmt.Println("  If you meant to delete them:  olc-sync approve", s.Result.DeleteID)
 	}
+}
+
+// roughly gives a duration to the unit that matters.
+func roughly(d time.Duration) string {
+	switch {
+	case d >= 48*time.Hour:
+		return fmt.Sprintf("%d days", int(d.Hours()/24+0.5))
+	case d >= 2*time.Hour:
+		return fmt.Sprintf("%d hours", int(d.Hours()+0.5))
+	case d >= 2*time.Minute:
+		return fmt.Sprintf("%d minutes", int(d.Minutes()+0.5))
+	}
+	return "a minute or two"
 }
 
 func approve(data, id string) error {
@@ -269,6 +302,14 @@ func (d *daemon) space(i int, state, detail string, change func(*spaceStatus)) {
 	if change != nil {
 		change(s)
 	}
+	d.save()
+}
+
+// progress publishes how far the running cycle of one space is.
+func (d *daemon) progress(i int, p syncer.Progress) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.st.Spaces[i].Progress = p
 	d.save()
 }
 
@@ -534,14 +575,18 @@ func (d *daemon) idle(ctx context.Context, s *space, limit time.Duration) {
 func (d *daemon) cycle(ctx context.Context, s *space) (syncer.Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	i := slices.Index(d.spaces, s)
 	go func() {
 		for sleep(ctx, 2*time.Second, nil) {
 			if paused(d.data, s.Name) {
 				cancel()
 			}
+			d.progress(i, s.engine.Progress())
 		}
 	}()
-	return s.engine.Cycle(ctx)
+	res, err := s.engine.Cycle(ctx)
+	d.progress(i, s.engine.Progress())
+	return res, err
 }
 
 // syncSpace keeps one space in sync until the connection fails.
