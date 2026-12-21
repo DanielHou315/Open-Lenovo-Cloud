@@ -244,6 +244,27 @@ func TestDeletes(t *testing.T) {
 	}
 }
 
+func TestRunEndsOnTime(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Slice, c.Transfers = time.Nanosecond, 1 })
+	for i := range 30 {
+		r.rwrite(fmt.Sprint("small/", i), "x")
+	}
+	res := r.cycle()
+	if res.Paused == 0 || res.Done > 10 {
+		t.Fatalf("one run did everything: %+v", res)
+	}
+	if p := r.e.Progress(); p.Phase != "done" || p.Planned < 30 || p.Done == 0 || p.Listed == 0 {
+		t.Fatalf("progress: %+v", p)
+	}
+	for range 60 {
+		if res := r.cycle(); res.Done == 0 && res.Waiting == 0 {
+			r.want(nil)
+			return
+		}
+	}
+	t.Fatal("never finishes")
+}
+
 func TestKeep(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Keep = true })
 	for _, f := range []string{"tv/show/1", "tv/show/2", "film", "stay"} {

@@ -51,7 +51,7 @@ type Config struct {
 	Logf   func(string, ...any)
 
 	Settle       time.Duration // a file modified more recently than this is still being written
-	Slice        time.Duration // long transfers pause after this, so new changes get noticed
+	Slice        time.Duration // a run starts no new transfer after this, so new changes get noticed
 	ChunkTarget  time.Duration // chunk size adapts to take about this long
 	ChunkTimeout time.Duration
 	IdleTimeout  time.Duration // a download that receives nothing for this long is dead
@@ -100,6 +100,45 @@ type Engine struct {
 	chunk    int64
 	failMu   sync.Mutex
 	failures map[string]*failure
+
+	progMu sync.Mutex
+	prog   Progress
+}
+
+// Progress describes the cycle in progress.
+type Progress struct {
+	Phase      string    `json:"phase"` // "scanning", "listing the NAS", "transferring", "done"
+	Listed     int       `json:"folders_listed"`
+	Planned    int       `json:"transfers_planned"`
+	Done       int       `json:"transfers_done"`
+	Bytes      int64     `json:"bytes_done"`
+	TotalBytes int64     `json:"bytes_planned"`
+	Started    time.Time `json:"started"` // of the current phase
+	Updated    time.Time `json:"updated"` // last time anything moved
+}
+
+// Progress returns a snapshot. It is safe to call while a cycle runs.
+func (e *Engine) Progress() Progress {
+	e.progMu.Lock()
+	defer e.progMu.Unlock()
+	return e.prog
+}
+
+func (e *Engine) progress(f func(*Progress)) {
+	e.progMu.Lock()
+	defer e.progMu.Unlock()
+	f(&e.prog)
+	e.prog.Updated = time.Now()
+}
+
+func (e *Engine) phase(name string) {
+	e.progress(func(p *Progress) {
+		listed := p.Listed
+		if name == "scanning" { // a new cycle
+			listed = 0
+		}
+		*p = Progress{Phase: name, Listed: listed, Started: time.Now()}
+	})
 }
 
 type failure struct {
@@ -190,10 +229,13 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 	if err != nil {
 		return res, err
 	}
+	e.phase("scanning")
+	defer e.progress(func(p *Progress) { p.Phase = "done" })
 	local, err := e.scanLocal(ctx, base)
 	if err != nil {
 		return res, fmt.Errorf("scan local folder: %w", err)
 	}
+	e.phase("listing the NAS")
 	remote, err := e.scanRemote(ctx)
 	if err != nil {
 		return res, fmt.Errorf("scan NAS: %w", err)
@@ -464,6 +506,7 @@ func (e *Engine) scanRemote(ctx context.Context) (map[string]Remote, error) {
 		}
 		dir := e.rpath(rel)
 		es, err := e.cfg.API.List(ctx, dir)
+		e.progress(func(p *Progress) { p.Listed++ })
 		if err == nil && len(es) == 0 {
 			// A folder that is missing or unreadable also lists as empty.
 			var st oneapi.Entry
@@ -545,6 +588,9 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 			if conflict != "" {
 				res.Conflicts = append(res.Conflicts, conflict)
 			}
+			if op.Kind == Upload || op.Kind == Download || op.Kind == Merge {
+				e.progress(func(p *Progress) { p.Done++ })
+			}
 			if op.Kind != Record && op.Kind != Forget {
 				res.Done++
 				e.cfg.Logf("%s: %s", op.Kind, op.Path)
@@ -578,6 +624,13 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 		return op.Remote.Size
 	}
 	sort.SliceStable(transfers, func(i, j int) bool { return size(transfers[i]) < size(transfers[j]) })
+	e.phase("transferring")
+	e.progress(func(p *Progress) {
+		p.Planned = len(transfers)
+		for _, op := range transfers {
+			p.TotalBytes += size(op)
+		}
+	})
 	queue := make(chan Op)
 	var wg sync.WaitGroup
 	for range e.cfg.Transfers {
@@ -589,7 +642,16 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 			}
 		}()
 	}
-	for _, op := range transfers {
+	for i, op := range transfers {
+		// Large files check the time themselves; this stops a long queue of small
+		// ones. Every run gets something done, however short Slice is.
+		if i > 0 && time.Now().After(deadline) {
+			mu.Lock()
+			res.Waiting++
+			res.Paused++
+			mu.Unlock()
+			continue
+		}
 		queue <- op
 	}
 	close(queue)
@@ -851,6 +913,7 @@ func (e *Engine) upload(ctx context.Context, op Op, deadline time.Time) error {
 		e.adapt(int64(len(buf)), time.Since(start))
 		up.id = id
 		up.offset += int64(len(buf))
+		e.progress(func(p *Progress) { p.Bytes += int64(len(buf)) })
 		if err := e.st.putUpload(op.Path, up); err != nil {
 			return err
 		}
@@ -958,6 +1021,7 @@ func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp stri
 		src := &idleReader{rc, timer, e.cfg.IdleTimeout}
 		for off < op.Remote.Size {
 			n, err := io.CopyN(f, src, min(op.Remote.Size-off, 1<<20))
+			e.progress(func(p *Progress) { p.Bytes += n })
 			off += n
 			if off == op.Remote.Size {
 				break
