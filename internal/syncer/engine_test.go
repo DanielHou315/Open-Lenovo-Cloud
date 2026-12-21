@@ -265,6 +265,18 @@ func TestRunEndsOnTime(t *testing.T) {
 	t.Fatal("never finishes")
 }
 
+func TestLargeUploadsGoOneAtATimeInSmallRequests(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.MinChunk, c.ChunkTarget = 256<<10, time.Hour }) // chunks would grow
+	for i := range 3 {
+		r.write(fmt.Sprint("big", i), strings.Repeat(fmt.Sprint(i), 3<<20))
+	}
+	r.settle()
+	r.want(nil)
+	if r.nas.maxChunk > maxChunk || r.nas.maxOpen != 1 {
+		t.Fatalf("largest request %d bytes, %d uploads at once", r.nas.maxChunk, r.nas.maxOpen)
+	}
+}
+
 func TestKeep(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Keep = true })
 	for _, f := range []string{"tv/show/1", "tv/show/2", "film", "stay"} {

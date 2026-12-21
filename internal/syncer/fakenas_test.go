@@ -25,6 +25,8 @@ type fakeNAS struct {
 	nextID   int
 	calls    map[string]int
 	bytesIn  int
+	maxChunk int // largest upload request
+	maxOpen  int // most uploads under way at once
 	session  int
 
 	dropRate float64                     // chance that a connection breaks
@@ -186,12 +188,14 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		dst := path.Join(r.FormValue("todir"), r.FormValue("name"))
 		after := gate("upload", dst)
 		n.bytesIn += len(b)
+		n.maxChunk = max(n.maxChunk, len(b))
 		id, off := r.FormValue("pid"), 0
 		if id == "" {
 			n.nextID++
 			id = fmt.Sprint("pid", n.nextID)
 			size, _ := strconv.Atoi(r.FormValue("size"))
 			n.uploads[id] = &pending{dst: dst, size: size, replace: r.FormValue("overwrite") == "1"}
+			n.maxOpen = max(n.maxOpen, len(n.uploads))
 		} else {
 			off, _ = strconv.Atoi(r.FormValue("offset"))
 		}

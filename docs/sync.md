@@ -112,7 +112,7 @@ Each run (`internal/syncer`):
 4. applies the changes, small files first and deletions last. Just before each step it checks that the
    file is still as scanned, and leaves it for the next run if not.
 
-For slow and broken links: uploads go in chunks sized to take about 20 seconds, downloads go to
+For slow and broken links: uploads go in chunks of up to 1 MiB, one large file at a time (the NAS stalls on larger requests and is slower with several at once), downloads go to
 `.olc-tmp`, and both resume after a restart. A file appears under its name only when complete. After 10
 minutes a run starts no new transfer, and a long one pauses, so that new changes get through. Small
 files download six at a time, large ones three. A finished download is checked before it goes live:

@@ -34,7 +34,7 @@ const (
 	tmpDir     = ".olc-tmp"
 	trashDir   = ".olc-trash"
 
-	maxChunk   = 16 << 20
+	maxChunk   = 1 << 20 // larger upload requests often stall on the NAS before it replies
 	firstChunk = 1 << 20
 )
 
@@ -745,17 +745,23 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 	// Small files are mostly waiting for replies, so more of them run at once.
 	queue := make(chan Op)
 	large := make(chan struct{}, e.cfg.Transfers)
+	uploads := make(chan struct{}, 1) // the NAS takes uploads slower side by side
 	var wg sync.WaitGroup
 	for range 2 * e.cfg.Transfers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for op := range queue {
-				if size(op) >= smallFile {
+				switch {
+				case size(op) >= smallFile && op.Kind == Upload:
+					uploads <- struct{}{}
+					do(op)
+					<-uploads
+				case size(op) >= smallFile:
 					large <- struct{}{}
 					do(op)
 					<-large
-				} else {
+				default:
 					do(op)
 				}
 			}
