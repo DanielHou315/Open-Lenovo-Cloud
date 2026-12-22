@@ -1079,3 +1079,59 @@ func TestRandomised(t *testing.T) {
 		})
 	}
 }
+
+// TestNothingGoesIntoAMissingFolder: the NAS would make the folder by itself, and
+// then never index it or what is in it.
+func TestNothingGoesIntoAMissingFolder(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Remote = "public"; c.Backoff = time.Hour })
+	r.write("a/b/f", "x")
+	r.nas.setHook(func(kind, p string) string {
+		if kind == "managemkdir" && p == r.rpath("a") {
+			return "drop"
+		}
+		return ""
+	})
+	if _, err := r.e.Cycle(context.Background()); err == nil {
+		t.Fatal("no error from a dropped request")
+	}
+	r.nas.setHook(nil)
+	r.nas.mu.Lock()
+	r.nas.calls = map[string]int{}
+	r.nas.mu.Unlock()
+	r.cycle() // "a" waits before it is tried again
+	r.nas.mu.Lock()
+	made, sent := r.nas.calls["managemkdir"], r.nas.calls["upload"]
+	r.nas.mu.Unlock()
+	if made != 0 || sent != 0 {
+		t.Fatalf("%d folders made and %d uploads with the outer folder missing", made, sent)
+	}
+	r.e.failures["a"].next = time.Now()
+	r.settle()
+	r.want(nil)
+
+	// A failure of a folder that is settled since must not hold back what is in it.
+	r.e.failures["a"] = &failure{count: 1, next: time.Now().Add(time.Hour)}
+	r.write("a/new", "y")
+	r.settle()
+	r.want(nil)
+}
+
+func TestFullListingMoreOftenWhenCaughtUp(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Remote = "public" })
+	r.rwrite("d/f", "x")
+	r.settle()
+	r.nas.mu.Lock()
+	r.nas.rename(r.rpath("d/f"), r.rpath("d/g"))
+	r.nas.mu.Unlock()
+	r.e.cacheAt = time.Now().Add(-r.e.cfg.FullList / 2)
+	r.e.behind = true
+	r.cycle()
+	if l, _ := r.trees(); l["d/f"] == "" {
+		t.Fatal("listed in full while work was waiting")
+	}
+	r.e.behind = false
+	r.cycle()
+	if l, _ := r.trees(); l["d/g"] == "" || l["d/f"] != "" {
+		t.Fatalf("rename not seen once caught up: %v", l)
+	}
+}

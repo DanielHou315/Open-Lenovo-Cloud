@@ -64,9 +64,10 @@ type Config struct {
 	TrashKeep    time.Duration
 	MinFree      int64         // bytes to leave free on the local disk
 	Transfers    int           // large files at once; small ones get as many again
-	FullList     time.Duration // a space with a change index is still listed in full this often
-	MinChunk     int64
-	Backoff      time.Duration // first wait after a file fails; doubles each time
+	FullList     time.Duration // a space with a change index is still listed in full this often while
+	//                              work is waiting, and four times as often once it has caught up
+	MinChunk int64
+	Backoff  time.Duration // first wait after a file fails; doubles each time
 }
 
 func (c *Config) defaults() {
@@ -113,6 +114,7 @@ type Engine struct {
 	cache     map[string]Remote
 	cacheMark string
 	cacheAt   time.Time
+	behind    bool        // the last cycle left work waiting
 	stale     atomic.Bool // this cycle changed, or found changes on, the NAS
 
 	progMu sync.Mutex
@@ -282,6 +284,7 @@ func (e *Engine) Cycle(ctx context.Context) (Result, error) {
 
 	e.stale.Store(false)
 	err = e.run(ctx, ops, &res)
+	e.behind = res.Waiting > 0
 	if e.stale.Load() {
 		e.cache = nil
 	}
@@ -517,7 +520,8 @@ func indexed(remote string) bool { return remote == "public" || strings.HasPrefi
 
 // listRemote returns the NAS side. Where the NAS keeps a change index, it lists
 // in full only if the index changed, this engine changed something on the NAS, or
-// FullList has passed; renames show only in the index-free full listing.
+// FullList has passed. The index misses renames and moves, and files in folders
+// it never saw made (see oneapi.Client.IndexMark); only a full listing shows them.
 func (e *Engine) listRemote(ctx context.Context) (map[string]Remote, error) {
 	if !indexed(e.cfg.Remote) {
 		return e.scanRemote(ctx)
@@ -530,7 +534,11 @@ func (e *Engine) listRemote(ctx context.Context) (map[string]Remote, error) {
 		e.cache = nil
 		return e.scanRemote(ctx) // no usable index: list every time
 	}
-	if e.cache != nil && mark == e.cacheMark && time.Since(e.cacheAt) < e.cfg.FullList {
+	every := e.cfg.FullList
+	if !e.behind {
+		every /= 4 // nothing to transfer: the link has time to spare
+	}
+	if e.cache != nil && mark == e.cacheMark && time.Since(e.cacheAt) < every {
 		return maps.Clone(e.cache), nil
 	}
 	e.cache = nil
@@ -666,6 +674,17 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	deadline := time.Now().Add(e.cfg.Slice)
+	e.failMu.Lock()
+	pending := map[string]bool{}
+	for _, op := range ops {
+		pending[op.Path] = true
+	}
+	for p := range e.failures {
+		if !pending[p] { // settled some other way; it must not hold back what is in it
+			delete(e.failures, p)
+		}
+	}
+	e.failMu.Unlock()
 	var mu sync.Mutex
 	do := func(op Op) {
 		if ctx.Err() != nil {
@@ -813,6 +832,18 @@ func (e *Engine) ready(p string) bool {
 	return f == nil || time.Now().After(f.next)
 }
 
+// parentFailed tells whether a folder that p is in could not be made or synced.
+func (e *Engine) parentFailed(p string) bool {
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
+		if e.failures[d] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) clearFailure(p string) {
 	e.failMu.Lock()
 	defer e.failMu.Unlock()
@@ -839,6 +870,11 @@ func (e *Engine) fail(p string, err error) {
 
 func (e *Engine) apply(ctx context.Context, op Op, deadline time.Time) (conflict string, err error) {
 	name, rpath := e.abs(op.Path), e.rpath(op.Path)
+	if (op.Kind == MkdirRemote || op.Kind == Upload) && e.parentFailed(op.Path) {
+		// Inside a missing folder the NAS would make it implicitly, and it never
+		// indexes a folder made that way, nor anything put in it later.
+		return "", fmt.Errorf("%w: its folder is not on the NAS yet", errChanged)
+	}
 	switch op.Kind {
 	case Forget:
 		return "", e.st.forget(op.Path)
