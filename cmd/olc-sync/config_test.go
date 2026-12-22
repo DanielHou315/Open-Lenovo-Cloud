@@ -44,24 +44,31 @@ func TestConfigFirstStartAndCommands(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var problems []string
+	problems := make(chan string, 10)
 	changed := make(chan bool, 1)
 	go func() {
 		changed <- configChanged(ctx, loaded, time.Millisecond, func(err error) {
 			if err != nil {
-				problems = append(problems, err.Error())
+				problems <- err.Error()
 			}
 		})
 	}()
-	time.Sleep(20 * time.Millisecond)
-	if err := os.WriteFile(configFile(), []byte("broken"), 0o644); err != nil { // a bad hand edit
+	// Written in one step, as the watcher polls fast enough here to see a half-written file twice.
+	if err := writeFile(configFile(), []byte("broken")); err != nil { // a bad hand edit
 		t.Fatal(err)
 	}
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case p := <-problems:
+		if !strings.Contains(p, "line 1") {
+			t.Fatalf("bad edit reported as %q", p)
+		}
+	case <-ctx.Done():
+		t.Fatal("bad edit not reported")
+	}
 	if err := addSpace(data, "Films", "public/films", true); err == nil {
 		t.Fatal("edited a file that does not parse")
 	}
-	if err := os.WriteFile(configFile(), loaded, 0o644); err != nil {
+	if err := writeFile(configFile(), loaded); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -75,8 +82,8 @@ func TestConfigFirstStartAndCommands(t *testing.T) {
 	if !<-changed {
 		t.Fatal("change not noticed")
 	}
-	if len(problems) != 1 || !strings.Contains(problems[0], "line 1") {
-		t.Fatalf("bad edit reported as %q", problems)
+	if len(problems) > 0 {
+		t.Fatalf("also reported: %q", <-problems)
 	}
 	b, _ := os.ReadFile(configFile())
 	if !strings.Contains(string(b), "Films = group/1_a/films keep\n") || !strings.HasPrefix(string(b), "# The spaces") {
