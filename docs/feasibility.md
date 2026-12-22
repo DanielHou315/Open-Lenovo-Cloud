@@ -1,5 +1,9 @@
 # Feasibility
 
+> **Historical.** This is the assessment that started the project, when the plan was a native Mac
+> app. The project became `olc-sync`, a Linux sync service: see [sync.md](sync.md). The protocol
+> findings here still hold.
+
 Can a native Apple Silicon client replace 联想个人云 for macOS? Assessed 2026-12-15 from the app binary
 (see [protocol.md](protocol.md)) and public sources, then confirmed the same day against the live
 device over the remote tunnel (see [Live verification](#live-verification)).
@@ -26,7 +30,7 @@ is login, which needs Lenovo's cloud.
 
 ## Live verification
 
-2026-12-15, Mac on a different network from the NAS (parents' home):
+2026-12-15, Mac on a different network from the NAS:
 
 1. Rosetta 2 installed; a replacement `/Library/LaunchDaemons/net.memenet.sdvn.service.plist` runs
    `sdvnd`. The daemon came up and created its control socket.
@@ -64,7 +68,7 @@ only through MemeNet. Chosen path:
   (remote-assist route, unverified) and run Tailscale there (userspace/`tun`-less mode if the box has
   no `/dev/net/tun`). Then remote access needs neither Rosetta, Lenovo's cloud, nor MemeNet, and is
   faster. Risk: a firmware update may revert it.
-- **D — VPN on the parents' router (fallback).** A router that speaks WireGuard/Tailscale, or a cheap
+- **D — VPN on the router at the NAS's site (fallback).** A router that speaks WireGuard/Tailscale, or a cheap
   travel router (e.g. GL.iNet) plugged in once. No NAS root needed.
 
 ## Proposed approach
