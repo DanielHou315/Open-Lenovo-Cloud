@@ -29,28 +29,39 @@ import (
 
 const usage = `usage: olc-sync <command>
 
-  run                     sync until stopped
-  login                   sign in to the Lenovo account
-  status                  show what the running sync is doing
+See what is going on:
+  status                  what each space is doing, and what needs you
   status --check          exit with an error if syncing is not working
-  spaces                  list the folders on the NAS, their size, and which are synced
-  pause <space>           stop syncing one space until it is resumed
-  resume <space>          continue a paused space
+  spaces                  the folders on the NAS, their size, and which are synced
+
+Choose what to sync (the running sync applies changes within seconds):
+  add <name> <NAS path> [--keep]
+                          sync a NAS folder into the subfolder <name>. NAS paths:
+                            /             your personal space
+                            public        the public space, or one folder of it: public/films
+                            group/<id>    a group space; see "olc-sync spaces"
+                          With --keep, files deleted or moved away here stay on the NAS.
+  remove <name>           stop syncing a space; its local files stay
+  pause <name>            stop syncing a space for now, until it is resumed
+  resume <name>           continue a paused space
+
+Act on what status reports:
   approve <id>            allow a large deletion that is being held back
   fetch <space> [path]    download again what a "keep" space has on the NAS only
+  login                   sign in to the Lenovo account
+
+  run                     sync until stopped (what the container does)
   help                    show this text
+
+Files:
+  spaces.conf    the spaces, in $XDG_CONFIG_HOME/open-lenovo-cloud (default ~/.config/...),
+                 or OLC_CONFIG_DIR; one "name = NAS path [keep]" per line
+  data folder    credentials and databases, in $XDG_DATA_HOME/open-lenovo-cloud
+                 (default ~/.local/share/...), or OLC_DATA_DIR
 
 Environment:
   OLC_SYNC_DIR   the local folder; every space gets a subfolder in it
-  OLC_SPACES     what to sync, as name=NAS path[:keep],... (default "` + defaultSpaces + `")
-                   /              your personal space
-                   public         the public space, or one folder of it: public/films
-                   group/<id>     a group space; see "olc-sync spaces"
-                 With :keep, files deleted or moved away here stay on the NAS.
   OLC_INTERVAL   how often to look for changes on the NAS (default 5m)
-  OLC_DATA_DIR   credentials and databases (default ~/.local/share/open-lenovo-cloud)
-
-Example: OLC_SPACES="Me=/,Public=public,Films=group/1_ab/films:keep"
 `
 
 func env(k, def string) string {
@@ -83,6 +94,10 @@ func main() {
 		fmt.Print(usage)
 	case args[0] == "spaces" && n == 1:
 		err = showSpaces(data)
+	case args[0] == "add" && (n == 3 || (n == 4 && args[3] == "--keep")):
+		err = addSpace(data, args[1], args[2], n == 4)
+	case args[0] == "remove" && n == 2:
+		err = removeSpace(data, args[1])
 	case (args[0] == "pause" || args[0] == "resume") && n == 2:
 		err = setPaused(data, args[1], args[0] == "pause")
 	case args[0] == "fetch" && (n == 2 || n == 3):
@@ -132,6 +147,7 @@ type status struct {
 	Detail  string        `json:"detail,omitempty"`
 	Updated time.Time     `json:"updated"`
 	Spaces  []spaceStatus `json:"spaces"`
+	Config  string        `json:"config_problem,omitempty"` // the spaces file cannot be used
 }
 
 type spaceStatus struct {
@@ -164,7 +180,13 @@ func showStatus(data string, check bool) error {
 	if s.Detail != "" {
 		fmt.Println("detail:    ", s.Detail)
 	}
-	bad := s.State == "stopped" || s.State == "sign-in needed"
+	if s.State == "sign-in needed" {
+		fmt.Println("to do:      olc-sync login")
+	}
+	if s.Config != "" {
+		fmt.Println("spaces:    ", s.Config)
+	}
+	bad := s.State == "stopped" || s.State == "sign-in needed" || s.Config != ""
 	// A long transfer keeps a run busy, so allow for that.
 	old := time.Since(s.Updated) > 45*time.Minute
 	for _, sp := range s.Spaces {
@@ -179,6 +201,9 @@ func showStatus(data string, check bool) error {
 		moving := sp.State == "syncing" && time.Since(sp.Progress.Updated) < 30*time.Minute
 		old = old || (time.Since(sp.LastSync) > 2*time.Hour && !moving)
 	}
+	if !check {
+		fmt.Println("\nMore: olc-sync spaces (what can be synced), add, remove, pause, resume; olc-sync help")
+	}
 	switch {
 	case check && bad:
 		return errors.New("needs attention")
@@ -192,6 +217,9 @@ func showSpace(s spaceStatus) {
 	fmt.Printf("\n%s: %s\n  NAS path:  %s (%s)\n", s.Name, s.State, s.Remote, mode(s.Keep))
 	if s.Detail != "" {
 		fmt.Println("  detail:   ", s.Detail)
+	}
+	if s.State == "paused" {
+		fmt.Println("  to do:     olc-sync resume", s.Name)
 	}
 	if !s.LastSync.IsZero() {
 		fmt.Printf("  last sync: %s (%s ago)\n", s.LastSync.Local().Format(time.DateTime), time.Since(s.LastSync).Round(time.Second))
@@ -279,6 +307,18 @@ type daemon struct {
 	st status // st.Spaces matches spaces
 }
 
+// configProblem publishes a spaces file that cannot be used, or nil once it can.
+func (d *daemon) configProblem(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.st.Config = ""
+	if err != nil {
+		d.st.Config = err.Error() + "; still syncing as before"
+		log.Print(d.st.Config)
+	}
+	d.save()
+}
+
 // report publishes the state of the connection.
 func (d *daemon) report(state, detail string) {
 	d.mu.Lock()
@@ -334,10 +374,6 @@ func run(ctx context.Context, data string) error {
 	if err != nil || every < 10*time.Second {
 		return errors.New("OLC_INTERVAL must be a duration of at least 10s, like 5m")
 	}
-	spaces, err := parseSpaces(env("OLC_SPACES", defaultSpaces))
-	if err != nil {
-		return err
-	}
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		return err
 	}
@@ -349,8 +385,33 @@ func run(ctx context.Context, data string) error {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return errors.New("another olc-sync is already running with this data folder")
 	}
-	d := &daemon{life: ctx, data: data, root: root, every: every, spaces: spaces, tok: &tokens{file: sessionFile(data), lc: lenovo.NewClient()}}
-	old, _ := readStatus(data)
+	for {
+		spaces, loaded, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		sctx, cancel := context.WithCancel(ctx)
+		d := &daemon{life: sctx, data: data, root: root, every: every, spaces: spaces, tok: &tokens{file: sessionFile(data), lc: lenovo.NewClient()}}
+		var changed atomic.Bool
+		go func() {
+			if configChanged(sctx, loaded, 3*time.Second, d.configProblem) {
+				changed.Store(true)
+				cancel()
+			}
+		}()
+		err = d.serve(sctx)
+		cancel()
+		if err != nil || !changed.Load() || ctx.Err() != nil {
+			return err
+		}
+		log.Printf("the spaces changed; starting again with them")
+	}
+}
+
+// serve syncs the daemon's spaces until ctx ends.
+func (d *daemon) serve(ctx context.Context) error {
+	spaces := d.spaces
+	old, _ := readStatus(d.data)
 	for _, s := range spaces {
 		st := spaceStatus{Name: s.Name}
 		for _, o := range old.Spaces {

@@ -12,9 +12,11 @@ direnv, run `source .envrc` first.
 ```sh
 mkdir -p "$OLC_SYNC_DIR"
 mkdir -p -m 700 "${XDG_DATA_HOME:-$HOME/.local/share}/open-lenovo-cloud"
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/open-lenovo-cloud"
 docker compose build
 docker compose run --rm olc-sync login        # sign in, then paste the address of the icon-only page you land on
-docker compose up -d
+docker compose up -d                          # syncs your personal space to start with
+docker compose exec olc-sync olc-sync spaces  # what else there is; then add what you want
 docker compose exec olc-sync olc-sync status
 ```
 
@@ -23,11 +25,11 @@ After changing a setting, run `docker compose up -d` again.
 | Setting | Meaning | Default |
 | --- | --- | --- |
 | `OLC_SYNC_DIR` | The local folder. Every space gets a subfolder in it. | required |
-| `OLC_SPACES` | What to sync, see below. | `Personal=/` |
 | `OLC_INTERVAL` | How often to look for changes on the NAS. | `5m` |
 | `OLC_UID`, `OLC_GID` | Owner of the local files. | `1000` |
 | `TZ` | Time zone of the log and status times. | `UTC` |
 | `XDG_DATA_HOME` | Its `open-lenovo-cloud` folder holds credentials and databases. | `~/.local/share` |
+| `XDG_CONFIG_HOME` | Its `open-lenovo-cloud/spaces.conf` lists what to sync; see below. | `~/.config` |
 
 That data folder contains `session.json` (credentials), one `sync.<name>.db` per space, and
 `machine-id`. **Keep `machine-id`.** Every new one registers another device with the Lenovo account,
@@ -39,8 +41,10 @@ Run them with `docker compose exec olc-sync olc-sync <command>`.
 
 | Command | Meaning |
 | --- | --- |
-| `status` | What every space is doing, with progress and an estimate during transfers, and any problems. `--check` exits with an error if something needs attention; a long first sync counts as fine while it moves. |
+| `status` | What every space is doing, what needs you, with progress and an estimate during transfers, and any problems. `--check` exits with an error if something needs attention; a long first sync counts as fine while it moves. |
 | `spaces` | The folders on the NAS with their sizes, and which are synced. Refreshed on connecting, at most hourly. |
+| `add <name> <NAS path> [--keep]` | Start syncing a NAS folder into the subfolder `name`. |
+| `remove <name>` | Stop syncing a space. Its local files stay. |
 | `pause <space>`, `resume <space>` | Switch one space off and on. Lasts across restarts. |
 | `approve <id>` | Allow a large deletion that is being held back. |
 | `fetch <space> [path]` | Download again what a `keep` space has on the NAS only. |
@@ -49,23 +53,29 @@ Run them with `docker compose exec olc-sync olc-sync <command>`.
 ## Choosing what to sync
 
 The NAS keeps your personal space, the public space and group spaces apart. `olc-sync spaces` lists
-them. `OLC_SPACES` holds the ones to sync, separated by commas, as `name=NAS path`:
+them. The ones to sync are in `spaces.conf`, one `name = NAS path` per line:
 
-```sh
-OLC_SPACES="Me=/,Public=public"                               # personal and public space
-OLC_SPACES="Me=/,Films=public/films:keep,Family=group/<id>"   # one public folder, and a group space
 ```
+Me = /                      # the personal space
+Films = public/films keep   # one folder of the public space
+Family = group/<id>         # a group space
+```
+
+Change it with `olc-sync add` and `olc-sync remove`, or edit it by hand. The running sync notices
+within seconds and starts again with the new spaces; a file it cannot read is shown by `status`, and
+syncing goes on as before. The first start makes the file, from `OLC_SPACES` if an older setup set it.
 
 Each becomes the subfolder `name`, with its own database, marker and deletion check.
 
 - **These are full copies.** Check the size first.
 - **Two-way is the default.** Deleting or moving away a file here also deletes it on the NAS, for
   everyone who uses that space.
-- **`:keep`** leaves the NAS copy alone when a file is deleted or moved away here, and does not download
+- **`keep`** leaves the NAS copy alone when a file is deleted or moved away here, and does not download
   it again. Use it to take files over into another library. Everything else stays two-way: new files,
   edits and renames go both ways, and deletions on the NAS arrive here. If a kept file changes on the
   NAS, the new version is downloaded. Switching back to two-way does not delete what was kept.
-- To stop syncing a space, pause it or remove its entry. Its local files stay. If you add the entry
+- **Group spaces have no recycle bin on the NAS.** There, a deletion is for good. Consider `keep`.
+- To stop syncing a space, pause it or remove it. Its local files stay. If you add the entry
   back, it continues where it was, and **catches up on deletions made meanwhile**.
 - The local subfolder must be new or empty the first time, so that private files are never published.
 - Everyone who can see a space also sees a small `.olc-sync` file in it.
