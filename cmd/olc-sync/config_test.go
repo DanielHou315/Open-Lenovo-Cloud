@@ -54,14 +54,15 @@ func TestConfigFirstStartAndCommands(t *testing.T) {
 		})
 	}()
 	time.Sleep(20 * time.Millisecond)
-	if err := os.WriteFile(configFile(), []byte("broken"), 0o644); err != nil { // a bad hand edit
+	// Written in one step, as the watcher polls fast enough here to see a half-written file twice.
+	if err := writeFile(configFile(), []byte("broken")); err != nil { // a bad hand edit
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
 	if err := addSpace(data, "Films", "public/films", true); err == nil {
 		t.Fatal("edited a file that does not parse")
 	}
-	if err := os.WriteFile(configFile(), loaded, 0o644); err != nil {
+	if err := writeFile(configFile(), loaded); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
