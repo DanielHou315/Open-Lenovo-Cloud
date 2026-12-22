@@ -78,8 +78,10 @@ Each becomes the subfolder `name`, with its own database, marker and deletion ch
   `OLC_INTERVAL` (default 5 minutes), because the NAS offers no usable change feed.
 - In `public`, a look at the NAS's file index takes seconds and shows whether a file was added,
   replaced or deleted. The space is listed in full only then, after this client changed something
-  there, and at least hourly. **Renames on the NAS can take up to an hour to arrive**, as can changes
-  that the index does not show.
+  there, and at least every 15 minutes, or hourly while a backlog transfers. **Renames and moves on
+  the NAS can take that long to arrive.** The index does not show them, nor anything in a folder that
+  another client made together with its parent in one step: the NAS never indexes such a folder.
+  olc-sync makes folders one at a time, and puts nothing into a folder the NAS does not have yet.
 - **Deleting here** moves the NAS copy to its recycle bin.
 - **Deleting on the NAS** deletes the local file for good. Restore it from the recycle bin on the NAS.
 - **Replaced versions:** when an edit on the NAS replaces a local file, the old version goes to
@@ -106,7 +108,7 @@ Each run (`internal/syncer`):
 1. checks both markers;
 2. scans both sides completely, and gives up if any part cannot be read. NAS folders are listed several
    to a request. In `public` the last listing is reused while the file index is unchanged, for at most
-   an hour, like Syncthing's hourly full rescan;
+   15 minutes, or an hour while work is waiting (like Syncthing's hourly full rescan);
 3. compares them with the state of the last sync, kept in SQLite. This is what tells a new file from
    one deleted on the other side. `Plan` makes all decisions and does no I/O;
 4. applies the changes, small files first and deletions last. Just before each step it checks that the

@@ -298,7 +298,10 @@ func (c *Client) ListMany(ctx context.Context, dirs []string) (map[string][]Entr
 }
 
 // IndexMark sums up the NAS's file index of the public space in a few seconds. It
-// changes when a file there is created, replaced or deleted, but not on a rename.
+// changes when a file there is created, replaced or deleted. A rename or move
+// updates the entry's path but not its ID or time, so the mark stays the same.
+// A mkdir that makes missing parents as well indexes only the topmost new folder:
+// the others, and everything later put in them, never show in the index.
 // Other spaces have no such index.
 func (c *Client) IndexMark(ctx context.Context) (string, error) {
 	var out struct {
