@@ -37,7 +37,31 @@ and after several the account refuses new ones (`ret=203`).
 
 ## Commands
 
-Run them with `docker compose exec olc-sync olc-sync <command>`.
+Every command but `run` works on the files in the data and config folders, so it can be run in the
+container or on the host. The running sync notices what they change within seconds.
+
+**In the container**, from anywhere on the host:
+
+```sh
+docker exec olc-sync olc-sync status                # while the container runs
+docker exec -it olc-sync olc-sync login             # -it for commands that ask something
+docker compose run --rm olc-sync login              # while it is stopped; in this folder, with .envrc loaded
+```
+
+**On the host**, take the binary out of the container (or build it with
+`CGO_ENABLED=0 go build ./cmd/olc-sync`), and run it as the user the container runs as (`OLC_UID`):
+
+```sh
+docker cp olc-sync:/usr/local/bin/olc-sync ~/.local/bin/
+olc-sync status
+```
+
+It uses the same folders as `docker-compose.yml` by default: `$XDG_DATA_HOME/open-lenovo-cloud` and
+`$XDG_CONFIG_HOME/open-lenovo-cloud`. Set `OLC_DATA_DIR` and `OLC_CONFIG_DIR` if they are elsewhere.
+Copy the binary again after updating the container. `olc-sync run` refuses to start while the
+container syncs, since both would use the same data folder.
+
+Paths in messages from the container are its own: `/sync`, `/data`, `/config`.
 
 | Command | Meaning |
 | --- | --- |
@@ -49,6 +73,19 @@ Run them with `docker compose exec olc-sync olc-sync <command>`.
 | `approve <id>` | Allow a large deletion that is being held back. |
 | `fetch <space> [path]` | Download again what a `keep` space has on the NAS only. |
 | `login` | Sign in, or sign in again. |
+| `help` | All commands and files, in short. |
+
+Common tasks:
+
+```sh
+olc-sync status                            # is everything fine, and what needs me?
+olc-sync spaces                            # what is on the NAS, and what is synced
+olc-sync add Films public/films --keep     # sync one more folder
+olc-sync pause Public                      # stop one space for now; resume Public continues
+olc-sync remove Films                      # stop syncing it; its local files stay
+olc-sync approve <id>                      # after status reports a held-back deletion
+olc-sync login                             # after status says "sign-in needed"
+```
 
 ## Choosing what to sync
 
