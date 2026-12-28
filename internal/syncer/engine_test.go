@@ -895,6 +895,45 @@ func TestCorruptDownloadIsCaught(t *testing.T) {
 	r.want(map[string]string{"f": strings.Repeat("2", hashFrom)})
 }
 
+// TestWrongNASChecksum: some intact files have a checksum on the NAS that does not
+// fit them. Two downloads that agree are kept; downloads that differ never are.
+func TestWrongNASChecksum(t *testing.T) {
+	r := newRig(t)
+	r.rwrite("f", strings.Repeat("1", hashFrom))
+	r.rwrite("g", strings.Repeat("1", hashFrom))
+	r.nas.mu.Lock()
+	r.nas.wrongHash = map[string]bool{"/f": true, "/g": true}
+	r.nas.mu.Unlock()
+	n := 0
+	r.nas.setHook(func(kind, p string) string {
+		if kind == "download" && p == "/g" { // damaged differently on every trip
+			n++
+			f := r.nas.files["/g"]
+			r.nas.files["/g"] = &node{data: strings.Repeat(fmt.Sprint(n%10), hashFrom), time: f.time}
+		}
+		return ""
+	})
+	res := r.cycle()
+	if l, _ := r.trees(); l["f"] != "" || !strings.Contains(res.Failed["f"], "checksum") {
+		t.Fatalf("a download the NAS's checksum rejects went live at once: %v", res.Failed)
+	}
+	for range 4 {
+		r.e.failMu.Lock()
+		for _, f := range r.e.failures {
+			f.next = time.Now()
+		}
+		r.e.failMu.Unlock()
+		r.cycle()
+	}
+	l, _ := r.trees()
+	if l["f"] != strings.Repeat("1", hashFrom) {
+		t.Fatal("an intact file with a wrong NAS checksum was never kept")
+	}
+	if l["g"] != "" {
+		t.Fatal("downloads that differ were kept")
+	}
+}
+
 func TestIndexSavesListing(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.Remote = "public" })
 	for i := range 30 {

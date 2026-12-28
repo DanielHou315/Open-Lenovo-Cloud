@@ -109,6 +109,7 @@ type Engine struct {
 	chunk    int64
 	failMu   sync.Mutex
 	failures map[string]*failure
+	mismatch map[string]string // path -> SHA-1, size and time of a download the NAS's checksum rejected
 
 	// The last full NAS listing, while the change index says it still holds.
 	cache     map[string]Remote
@@ -182,7 +183,7 @@ func New(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{cfg: cfg, st: st, chunk: firstChunk, failures: map[string]*failure{}}, nil
+	return &Engine{cfg: cfg, st: st, chunk: firstChunk, failures: map[string]*failure{}, mismatch: map[string]string{}}, nil
 }
 
 func (e *Engine) Close() error { return e.st.db.Close() }
@@ -1251,6 +1252,22 @@ func (e *Engine) verify(ctx context.Context, op Op, tmp string, fresh bool) erro
 	}
 	if err := e.sameRemote(ctx, op.Path, op.Remote); err != nil {
 		return err
+	}
+	// The NAS keeps a wrong checksum for some files that are intact (PNGs whose every
+	// block checks out, for example). Two whole downloads of the unchanged file that
+	// agree rule out damage on the way, so the file is taken as it is.
+	seen := fmt.Sprintf("%s %d %d", got, op.Remote.Size, op.Remote.Time)
+	e.failMu.Lock()
+	again := e.mismatch[op.Path] == seen
+	if again {
+		delete(e.mismatch, op.Path)
+	} else {
+		e.mismatch[op.Path] = seen
+	}
+	e.failMu.Unlock()
+	if again {
+		e.cfg.Logf("%s: the NAS's checksum is wrong for this file; two downloads agree, so it is kept", op.Path)
+		return nil
 	}
 	return errCorrupt
 }

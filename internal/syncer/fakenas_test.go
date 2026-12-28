@@ -16,18 +16,19 @@ import (
 
 // fakeNAS reproduces the behaviour measured on a live device, quirks included.
 type fakeNAS struct {
-	mu       sync.Mutex
-	files    map[string]*node // absolute path -> node
-	recycled []string         // contents
-	asked    []string         // the part of recycled that the client asked for
-	uploads  map[string]*pending
-	clock    int64
-	nextID   int
-	calls    map[string]int
-	bytesIn  int
-	maxChunk int // largest upload request
-	maxOpen  int // most uploads under way at once
-	session  int
+	wrongHash map[string]bool
+	mu        sync.Mutex
+	files     map[string]*node // absolute path -> node
+	recycled  []string         // contents
+	asked     []string         // the part of recycled that the client asked for
+	uploads   map[string]*pending
+	clock     int64
+	nextID    int
+	calls     map[string]int
+	bytesIn   int
+	maxChunk  int // largest upload request
+	maxOpen   int // most uploads under way at once
+	session   int
 
 	dropRate float64                     // chance that a connection breaks
 	rng      *rand.Rand                  //
@@ -330,7 +331,11 @@ func (n *fakeNAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if q.Method == "info" {
 			after()
 			f := n.files[p]
-			reply([]any{map[string]any{"hash": fmt.Sprintf("v1-%x", sha1.Sum([]byte(f.data))), "size": len(f.data)}})
+			sum := sha1.Sum([]byte(f.data))
+			if n.wrongHash[p] { // the NAS keeps checksums that do not fit some intact files
+				sum = sha1.Sum([]byte("stale"))
+			}
+			reply([]any{map[string]any{"hash": fmt.Sprintf("v1-%x", sum), "size": len(f.data)}})
 			return
 		}
 		switch q.Params.Cmd {

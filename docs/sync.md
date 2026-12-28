@@ -167,6 +167,8 @@ minutes a run starts no new transfer, and a long one pauses, so that new changes
 files download six at a time, large ones three. A finished download is checked before it goes live:
 a small one by the size and time that the NAS sent with it, a large one (4 MiB or more) against the
 NAS's SHA-1 where it has one, like Syncthing's block hashes, and otherwise by asking the NAS again.
+The NAS's SHA-1 is wrong for some intact files, so a file it rejects is downloaded once more, and
+kept if both downloads agree and the NAS says the file did not change.
 
 NAS behaviour that the code depends on is listed at the top of `internal/oneapi/client.go`. Two limits
 follow from it: an edit on the NAS that changes neither size nor timestamp goes unnoticed, and uploads
