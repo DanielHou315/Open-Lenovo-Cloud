@@ -714,6 +714,34 @@ func TestLongTransfersYield(t *testing.T) {
 	r.want(nil)
 }
 
+// A download that stops at the end of a run, or that the NAS's checksum rejects,
+// changes nothing on the NAS, so the next run keeps the saved listing.
+func TestUnfinishedDownloadKeepsListing(t *testing.T) {
+	for name, set := range map[string]func(*rig){
+		"slice":    func(r *rig) { r.e.cfg.Slice = time.Nanosecond },
+		"checksum": func(r *rig) { r.nas.wrongHash = map[string]bool{r.rpath("f"): true} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, func(c *Config) { c.Remote = "public" })
+			r.rwrite("d/f", "x")
+			r.settle()
+			r.rwrite("f", strings.Repeat("1", hashFrom))
+			r.nas.mu.Lock()
+			set(r)
+			r.nas.mu.Unlock()
+			lists := func() int { r.nas.mu.Lock(); defer r.nas.mu.Unlock(); return r.nas.calls["list request"] }
+			if res := r.cycle(); res.Waiting != 1 {
+				t.Fatalf("the download finished: %+v", res)
+			}
+			before := lists()
+			r.cycle()
+			if lists() != before {
+				t.Fatal("listed in full after a download that changed nothing on the NAS")
+			}
+		})
+	}
+}
+
 func TestEditDuringTransfer(t *testing.T) {
 	r := newRig(t)
 	r.write("up", strings.Repeat("1", 64))
