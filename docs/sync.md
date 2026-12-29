@@ -165,10 +165,12 @@ For slow and broken links: uploads go in chunks of up to 1 MiB, one large file a
 `.olc-tmp`, and both resume after a restart. A file appears under its name only when complete. After 10
 minutes a run starts no new transfer, and a long one pauses, so that new changes get through. Small
 files download six at a time, large ones three. A finished download is checked before it goes live:
-a small one by the size and time that the NAS sent with it, a large one (4 MiB or more) against the
-NAS's SHA-1 where it has one, like Syncthing's block hashes, and otherwise by asking the NAS again.
-The NAS's SHA-1 is wrong for some intact files, so a file it rejects is downloaded once more, and
-kept if both downloads agree and the NAS says the file did not change.
+a small one by the size and time that the NAS sent with it, one of 4 to 10 MiB against the NAS's
+SHA-1 where it has one, like Syncthing's block hashes, and otherwise by asking the NAS again. Above
+10 MiB the NAS's checksum is not the file's SHA-1 (it is the same however the file is uploaded, but
+matches no known way of hashing it), so those files are checked by size and time only. Should the
+NAS reject a file of 4 to 10 MiB, it is downloaded once more, and kept if both downloads agree and
+the NAS says the file did not change.
 
 NAS behaviour that the code depends on is listed at the top of `internal/oneapi/client.go`. Two limits
 follow from it: an edit on the NAS that changes neither size nor timestamp goes unnoticed, and uploads
