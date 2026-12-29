@@ -815,8 +815,9 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 }
 
 const (
-	smallFile = 1 << 20 // smaller files count as small transfers
-	hashFrom  = 4 << 20 // larger downloads are checked against the NAS's SHA-1
+	smallFile = 1 << 20  // smaller files count as small transfers
+	hashFrom  = 4 << 20  // larger downloads are checked against the NAS's SHA-1,
+	hashUpTo  = 10 << 20 // up to this size: above it, the NAS's checksum is not plain SHA-1
 )
 
 // touchesNAS tells whether an operation changes the NAS.
@@ -1229,7 +1230,7 @@ func (e *Engine) fetch(ctx context.Context, op Op, deadline time.Time) (tmp stri
 // are checked against the NAS's SHA-1 where it has one, like Syncthing's blocks,
 // and again by size and time unless one reply said both.
 func (e *Engine) verify(ctx context.Context, op Op, tmp string, fresh bool) error {
-	if op.Remote.Size < hashFrom {
+	if op.Remote.Size < hashFrom || op.Remote.Size > hashUpTo {
 		if fresh {
 			return nil
 		}

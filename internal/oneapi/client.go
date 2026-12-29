@@ -15,8 +15,9 @@
 //     file there changes its total or newest row; a rename changes neither.
 //   - "v1/file info" gives a file's SHA-1, filled in some time after it arrives. Its
 //     times are the index's and often differ from the listing's.
-//     For some files it is wrong: about 110 of 70,000 in one public space, all
-//     intact (PNGs whose every chunk CRC checks out), downloaded the same twice.
+//     Above 10 MiB it is not the content's SHA-1 (all 950 such files checked in one
+//     public space; uploading the same bytes again gives the same value), and it
+//     matches no other common hash of the content either. Up to 10 MiB it is right.
 //   - A download's Last-Modified is the listing's time.
 package oneapi
 

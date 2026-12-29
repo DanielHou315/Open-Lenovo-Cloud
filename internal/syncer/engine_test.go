@@ -923,6 +923,28 @@ func TestCorruptDownloadIsCaught(t *testing.T) {
 	r.want(map[string]string{"f": strings.Repeat("2", hashFrom)})
 }
 
+// Above hashUpTo the NAS's checksum is never plain SHA-1, so such a file is not
+// checked against it, and one download is enough.
+func TestBigFileSkipsNASChecksum(t *testing.T) {
+	r := newRig(t)
+	big := strings.Repeat("1", hashUpTo+1)
+	r.rwrite("f", big)
+	r.nas.mu.Lock()
+	r.nas.wrongHash = map[string]bool{"/f": true}
+	r.nas.mu.Unlock()
+	n := 0
+	r.nas.setHook(func(kind, p string) string {
+		if kind == "download" && p == "/f" {
+			n++
+		}
+		return ""
+	})
+	res := r.cycle()
+	if l, _ := r.trees(); l["f"] != big || len(res.Failed) > 0 || n != 1 {
+		t.Fatalf("a big file took %d downloads: %v", n, res.Failed)
+	}
+}
+
 // TestWrongNASChecksum: some intact files have a checksum on the NAS that does not
 // fit them. Two downloads that agree are kept; downloads that differ never are.
 func TestWrongNASChecksum(t *testing.T) {
