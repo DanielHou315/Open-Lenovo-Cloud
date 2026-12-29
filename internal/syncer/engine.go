@@ -701,8 +701,10 @@ func (e *Engine) run(ctx context.Context, ops []Op, res *Result) error {
 			e.stale.Store(true)
 		}
 		conflict, err := e.apply(ctx, op, deadline)
-		if err != nil {
-			e.stale.Store(true) // the listing may be out of date
+		// The listing may be out of date, unless a transfer only stopped for the next
+		// run or was rejected by the NAS's checksum: neither changes the NAS.
+		if err != nil && !errors.Is(err, errSlice) && !errors.Is(err, errCorrupt) {
+			e.stale.Store(true)
 		}
 		if IsNet(err) {
 			if ctx.Err() == nil { // one bad file must not block the others forever
